@@ -8,6 +8,7 @@
 
 import Foundation
 import SwiftyMobileDevice
+import ConcurrencyExtras
 
 public actor AppInstaller {
 
@@ -89,7 +90,10 @@ public actor AppInstaller {
     }
 
     // synchronous
-    public func install(progress: @escaping @Sendable (Stage) -> Void) async throws {
+    public func install(
+        timeout: TimeInterval? = nil,
+        progress: @escaping @Sendable (Stage) -> Void
+    ) async throws {
         let connection = try await Connection.connection(
             forUDID: udid,
             preferences: connectionPreferences
@@ -116,10 +120,83 @@ public actor AppInstaller {
         }
         defer { uploaded.delete() }
 
+        progress(.installing("Upload complete", 0))
+
         try Task.checkCancellation()
 
-        try await installer.install(uploaded: uploaded) { currentProgress in
-            progress(.installing(currentProgress.details, currentProgress.progress))
+        enum InstallResult {
+            case installerFinished
+            case assumedFinishedAfterVerification
+        }
+
+        enum InstallState {
+            case running
+            case finished
+            case failed(Swift.Error)
+        }
+
+        let lastProgress = LockIsolated<Double>(0)
+        let state = LockIsolated<InstallState>(.running)
+        let installerTask = Task {
+            do {
+                try await installer.install(uploaded: uploaded) { currentProgress in
+                    progress(.installing(currentProgress.details, currentProgress.progress))
+                    if let progressValue = currentProgress.progress {
+                        lastProgress.withValue { value in
+                            value = max(value, progressValue)
+                        }
+                    }
+                }
+                state.withValue { $0 = .finished }
+            } catch {
+                state.withValue { $0 = .failed(error) }
+            }
+        }
+
+        let start = Date()
+        var highProgressSince: Date?
+        var result: InstallResult?
+        while true {
+            try await Task.sleep(nanoseconds: 500_000_000)
+
+            switch state.value {
+            case .finished:
+                result = .installerFinished
+                break
+            case .failed(let error):
+                throw error
+            case .running:
+                break
+            }
+
+            if let timeout, timeout > 0, Date().timeIntervalSince(start) > timeout {
+                installerTask.cancel()
+                throw NSError(
+                    domain: "AppInstaller",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Install timed out"]
+                )
+            }
+
+            if lastProgress.value >= 0.9 {
+                if highProgressSince == nil {
+                    highProgressSince = Date()
+                } else if Date().timeIntervalSince(highProgressSince!) >= 5 {
+                    result = .assumedFinishedAfterVerification
+                    break
+                }
+            } else {
+                highProgressSince = nil
+            }
+
+            if result != nil {
+                break
+            }
+        }
+
+        if case .assumedFinishedAfterVerification = result {
+            installerTask.cancel()
+            progress(.installing("Complete", 1))
         }
 
         _ = connection
