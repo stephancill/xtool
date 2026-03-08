@@ -796,11 +796,16 @@ struct DevRunCommand: AsyncParsableCommand {
             if didStartProcess {
                 if process.isRunning {
                     process.terminate()
+                    for _ in 0..<20 where process.isRunning {
+                        usleep(50_000)
+                    }
                     if process.isRunning {
                         Darwin.kill(process.processIdentifier, SIGKILL)
+                        for _ in 0..<20 where process.isRunning {
+                            usleep(50_000)
+                        }
                     }
                 }
-                process.waitUntilExit()
             }
             pipe.fileHandleForReading.readabilityHandler = nil
         }
@@ -828,9 +833,39 @@ struct DevRunCommand: AsyncParsableCommand {
             throw Console.Error("Could not launch LLDB: \(error)")
         }
 
+        let signalReceived = LockIsolated(false)
+        let signalQueue = DispatchQueue(label: "xtool.attach.signals")
+        let previousSIGTERM = Darwin.signal(SIGTERM, SIG_IGN)
+        let previousSIGINT = Darwin.signal(SIGINT, SIG_IGN)
+        let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: signalQueue)
+        let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: signalQueue)
+        let terminateAttach: @Sendable () -> Void = {
+            signalReceived.withValue { $0 = true }
+            if process.isRunning {
+                process.terminate()
+                if process.isRunning {
+                    Darwin.kill(process.processIdentifier, SIGKILL)
+                }
+            }
+        }
+        sigtermSource.setEventHandler(handler: terminateAttach)
+        sigintSource.setEventHandler(handler: terminateAttach)
+        sigtermSource.resume()
+        sigintSource.resume()
+        defer {
+            sigtermSource.cancel()
+            sigintSource.cancel()
+            _ = Darwin.signal(SIGTERM, previousSIGTERM)
+            _ = Darwin.signal(SIGINT, previousSIGINT)
+        }
+
         let start = Date()
         var didTimeout = false
         while process.isRunning {
+            try Task.checkCancellation()
+            if signalReceived.value {
+                throw CancellationError()
+            }
             try await Task.sleep(nanoseconds: 200_000_000)
             if sawAttachSuccess.value {
                 process.terminate()
@@ -847,6 +882,10 @@ struct DevRunCommand: AsyncParsableCommand {
         let output = outputData.withValue { value in
             value.append(remaining)
             return String(decoding: value, as: UTF8.self)
+        }
+
+        if signalReceived.value || Task.isCancelled {
+            throw CancellationError()
         }
 
         if didTimeout {
@@ -1266,7 +1305,7 @@ struct DevRunCommand: AsyncParsableCommand {
             print()
             print("Installed app bundle ID: \(bundleID)")
             print("Launching app on device...")
-            if logs && !lldbLaunch {
+            if logs && !lldbLaunch && !attach {
                 let launched = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
                     try await launchWithConsole(
                         bundleID: bundleID,
@@ -1292,7 +1331,7 @@ struct DevRunCommand: AsyncParsableCommand {
             launchedProcessID = launchResult.processIdentifier
             selectedLogPID.withValue { $0 = launchResult.processIdentifier }
 
-            if logs && consoleSession == nil {
+            if logs && consoleSession == nil && !attach {
                 logTask = Task {
                     do {
                         try await streamLogs(
@@ -1311,49 +1350,89 @@ struct DevRunCommand: AsyncParsableCommand {
 
             if attach {
                 let localExecutable = output.appendingPathComponent(launchResult.executable.lastPathComponent)
-                print("Attaching debugger...")
-                let crashTracerAttached = LockIsolated(false)
-                debuggerTask = Task {
+                print("Attaching debugger (timeout: \(attachTimeout)s)...")
+                if client.connectionType == .network {
                     do {
-                        try await runCrashTracer(
+                        try await attach(
                             deviceIdentifier: launchResult.deviceIdentifier,
                             processIdentifier: launchResult.processIdentifier,
-                            localExecutable: localExecutable,
-                            verbosity: verbose,
-                            continueOnAttach: lldbLaunch,
-                            onAttached: {
-                                crashTracerAttached.withValue { $0 = true }
+                            localExecutable: localExecutable
+                        )
+                        try Task.checkCancellation()
+                        print("Attached to process successfully")
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        let launchedAppName = launchResult.executable.deletingLastPathComponent().deletingPathExtension().lastPathComponent
+                        await printAttachDiagnostics(
+                            on: client,
+                            processName: launchResult.executable.lastPathComponent,
+                            appName: launchedAppName
+                        )
+                        throw Console.Error("Wireless debugger attach failed: \(error)")
+                    }
+                } else {
+                    let crashTracerAttached = LockIsolated(false)
+                    debuggerTask = Task {
+                        do {
+                            try await runCrashTracer(
+                                deviceIdentifier: launchResult.deviceIdentifier,
+                                processIdentifier: launchResult.processIdentifier,
+                                localExecutable: localExecutable,
+                                verbosity: verbose,
+                                continueOnAttach: lldbLaunch,
+                                onAttached: {
+                                    crashTracerAttached.withValue { $0 = true }
+                                }
+                            )
+                        } catch is CancellationError {
+                        } catch {
+                            print("Crash tracer ended: \(error)")
+                        }
+                    }
+
+                    do {
+                        try await withTimeout(seconds: attachTimeout, operationName: "Attach") {
+                            while true {
+                                if crashTracerAttached.value {
+                                    return
+                                }
+                                try await Task.sleep(nanoseconds: 200_000_000)
                             }
+                        }
+                        print("Attached to process successfully")
+                    } catch {
+                        debuggerTask?.cancel()
+                        let launchedAppName = launchResult.executable.deletingLastPathComponent().deletingPathExtension().lastPathComponent
+                        await printAttachDiagnostics(
+                            on: client,
+                            processName: launchResult.executable.lastPathComponent,
+                            appName: launchedAppName
+                        )
+                        throw error
+                    }
+                }
+            }
+
+            if logs && consoleSession == nil && attach {
+                logTask = Task {
+                    do {
+                        try await streamLogs(
+                            on: client,
+                            processName: launchResult.executable.lastPathComponent,
+                            processIdentifier: selectedLogPID,
+                            bundleID: selectedBundleID,
+                            verbosity: verbose
                         )
                     } catch is CancellationError {
                     } catch {
-                        print("Crash tracer ended: \(error)")
+                        print("Log stream ended: \(error)")
                     }
-                }
-
-                do {
-                    try await withTimeout(seconds: attachTimeout, operationName: "Attach") {
-                        while true {
-                            if crashTracerAttached.value {
-                                return
-                            }
-                            try await Task.sleep(nanoseconds: 200_000_000)
-                        }
-                    }
-                    print("Attached to process successfully")
-                } catch {
-                    debuggerTask?.cancel()
-                    let launchedAppName = launchResult.executable.deletingLastPathComponent().deletingPathExtension().lastPathComponent
-                    await printAttachDiagnostics(
-                        on: client,
-                        processName: launchResult.executable.lastPathComponent,
-                        appName: launchedAppName
-                    )
-                    throw error
                 }
             }
 
             if logTask != nil || debuggerTask != nil {
+                print("Session active (logs/debugger attached). Press Ctrl+C to stop.")
                 while true {
                     try await Task.sleep(nanoseconds: 1_000_000_000)
                 }
