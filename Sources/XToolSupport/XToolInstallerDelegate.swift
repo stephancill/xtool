@@ -9,9 +9,21 @@ final class XToolAuthDelegate: TwoFactorAuthDelegate {
 }
 
 actor XToolInstallerDelegate: IntegratedInstallerDelegate {
+    struct StatusSnapshot: Sendable {
+        let stage: String?
+        let progressPercent: Int?
+        let updatedAt: Date?
+    }
+
     init() {}
 
     private let updateTask = LockIsolated<Task<Void, Never>?>(nil)
+    private let timestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     nonisolated func setPresentedMessage(_ message: IntegratedInstaller.Message?) {
         let text: String
@@ -28,42 +40,59 @@ actor XToolInstallerDelegate: IntegratedInstallerDelegate {
     }
 
     var prevStage: String?
-    var prevProgress: String?
+    var prevProgressPercent: Int?
+    var lastUpdateAt: Date?
+    private let statusSnapshot = LockIsolated(StatusSnapshot(stage: nil, progressPercent: nil, updatedAt: nil))
+
+    private func formatProgress(_ progressPercent: Int) -> String {
+        if progressPercent < 10 {
+            return "  \(progressPercent)%"
+        } else if progressPercent < 100 {
+            return " \(progressPercent)%"
+        }
+        return "\(progressPercent)%"
+    }
+
+    private func stagePrefix(stage: String, now: Date) -> String {
+        let timestamp = timestampFormatter.string(from: now)
+        if stage.caseInsensitiveCompare("Verifying") == .orderedSame,
+           let lastUpdateAt
+        {
+            let delta = String(format: "%.1fs", now.timeIntervalSince(lastUpdateAt))
+            return "[\(timestamp)] [\(stage)] (+\(delta))"
+        }
+        return "[\(timestamp)] [\(stage)]"
+    }
 
     private func _installerDidUpdate(toStage stage: String, progress: Double?) {
-        let progString: String?
-        if let progress = progress {
-            let progInt = Int(progress * 100)
-            if progInt < 10 {
-                progString = "  \(progInt)%"
-            } else if progInt < 100 {
-                progString = " \(progInt)%"
-            } else {
-                progString = "\(progInt)%"
-            }
-        } else {
-            progString = nil
-        }
+        let now = Date()
+        let prefix = stagePrefix(stage: stage, now: now)
+        let progressPercent = progress.map { Int($0 * 100) }
+        let progressText = progressPercent.map(formatProgress)
 
         defer {
             prevStage = stage
-            prevProgress = progString
+            prevProgressPercent = progressPercent
+            lastUpdateAt = now
+            statusSnapshot.withValue { snapshot in
+                snapshot = StatusSnapshot(stage: stage, progressPercent: progressPercent, updatedAt: now)
+            }
         }
 
         if stage != prevStage {
-            if let progString = progString {
-                print("\n[\(stage)] \(progString)", terminator: "")
+            if let progressText {
+                print("\n\(prefix) \(progressText)", terminator: "")
                 fflush(stdoutSafe)
             } else {
-                print("\n[\(stage)] ...", terminator: "")
+                print("\n\(prefix) ...", terminator: "")
                 fflush(stdoutSafe)
             }
-        } else if progString != prevProgress {
-            if let progString = progString {
-                print("\r[\(stage)] \(progString)", terminator: "")
+        } else if progressPercent != prevProgressPercent {
+            if let progressText {
+                print("\r\(prefix) \(progressText)", terminator: "")
                 fflush(stdoutSafe)
             } else {
-                print("\r[\(stage)]", terminator: "")
+                print("\r\(prefix)", terminator: "")
                 fflush(stdoutSafe)
             }
         }
@@ -76,6 +105,10 @@ actor XToolInstallerDelegate: IntegratedInstallerDelegate {
                 await _installerDidUpdate(toStage: stage, progress: progress)
             }
         }
+    }
+
+    nonisolated func currentStatus() -> StatusSnapshot {
+        statusSnapshot.value
     }
 
     func confirmRevocation(of certificates: [DeveloperServicesCertificate]) async -> Bool {

@@ -223,6 +223,11 @@ struct DevRunCommand: AsyncParsableCommand {
         help: "Attach phase timeout in seconds"
     ) var attachTimeout = 60
 
+    @Flag(
+        inversion: .prefixedNo,
+        help: "Launch app start-stopped before debugger attach"
+    ) var lldbLaunch = false
+
     private func withTimeout<T: Sendable>(
         seconds: Int,
         operationName: String,
@@ -264,6 +269,121 @@ struct DevRunCommand: AsyncParsableCommand {
         }
     }
 
+    private enum LogLineRules {
+        struct Sender {
+            let name: String
+            let pid: Int
+        }
+
+        static func parseSender(from line: String) -> Sender? {
+            guard let bracketOpen = line.lastIndex(of: "["),
+                  let bracketClose = line[bracketOpen...].firstIndex(of: "]"),
+                  bracketClose > bracketOpen
+            else {
+                return nil
+            }
+
+            let pidSegment = line[line.index(after: bracketOpen)..<bracketClose]
+            let pidToken = pidSegment.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: true).first
+            guard let pidToken,
+                  let pid = Int(pidToken)
+            else {
+                return nil
+            }
+
+            let prefix = line[..<bracketOpen]
+            guard let nameStart = prefix.lastIndex(of: " ") else { return nil }
+            let rawName = prefix[prefix.index(after: nameStart)...]
+            let name = rawName.split(separator: "(", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? String(rawName)
+            guard !name.isEmpty else { return nil }
+
+            return Sender(name: name, pid: pid)
+        }
+
+        static func looksLikeCrashSignal(_ line: String) -> Bool {
+            line.localizedCaseInsensitiveContains("fatal error")
+                || line.localizedCaseInsensitiveContains("uncaught exception")
+                || line.localizedCaseInsensitiveContains("terminating app")
+                || line.localizedCaseInsensitiveContains("exception type")
+                || line.localizedCaseInsensitiveContains("crash")
+                || line.localizedCaseInsensitiveContains("abort")
+        }
+
+        static func isTouchEventNoise(_ line: String) -> Bool {
+            line.localizedCaseInsensitiveContains("UIEvent")
+                || line.localizedCaseInsensitiveContains("Touch:")
+                || line.localizedCaseInsensitiveContains("systemGestureStateChange")
+                || line.localizedCaseInsensitiveContains("Sending UIEvent")
+                || line.localizedCaseInsensitiveContains("peekAppEvent")
+                || line.localizedCaseInsensitiveContains("TX focusApplication")
+        }
+
+        static func mentionsTarget(line: String, names: Set<String>, bundleID: String?, pid: Int?) -> Bool {
+            names.contains(where: { line.localizedCaseInsensitiveContains($0) })
+                || (bundleID.map { line.localizedCaseInsensitiveContains($0) } ?? false)
+                || (pid.map { line.contains("[\($0)]") || line.contains(" \($0) ") || line.contains("\($0):") } ?? false)
+        }
+
+        static func isTimestampedPlainMessage(_ line: String) -> Bool {
+            let hasTimestampPrefix = line.range(of: #"^\d{4}-\d{2}-\d{2}\s"#, options: .regularExpression) != nil
+            return hasTimestampPrefix && !line.contains("] [")
+        }
+
+        static func isLikelyDeveloperPrint(_ line: String) -> Bool {
+            let hasTimestampPrefix = line.range(of: #"^\d{4}-\d{2}-\d{2}\s"#, options: .regularExpression) != nil
+            return !hasTimestampPrefix
+                && !line.contains("Acquired tunnel connection to device.")
+                && !line.contains("Enabling developer disk image services.")
+                && !line.contains("Acquired usage assertion.")
+                && !line.hasPrefix("Launched application with ")
+                && !line.hasPrefix("Waiting for the application to terminate")
+        }
+    }
+
+    private struct ConsoleOutputPolicy {
+        typealias Sender = LogLineRules.Sender
+
+        let expectedNames: Set<String>
+        let bundleID: String
+        let level: Int
+
+        init(expectedNames: Set<String>, bundleID: String, verbosity: Int) {
+            self.expectedNames = expectedNames
+            self.bundleID = bundleID
+            self.level = max(0, min(verbosity, 3))
+        }
+
+        func parseSender(from line: String) -> Sender? {
+            LogLineRules.parseSender(from: line)
+        }
+
+        func isExpectedSender(_ sender: Sender?) -> Bool {
+            guard let sender else { return false }
+            return expectedNames.contains(sender.name)
+        }
+
+        func shouldPrint(line: String, sender: Sender?, observedPID: Int?) -> Bool {
+            let matchesProcess = isExpectedSender(sender)
+            let matchesPID = observedPID.map { sender?.pid == $0 } ?? true
+            let mentionsTarget = LogLineRules.mentionsTarget(line: line, names: expectedNames, bundleID: bundleID, pid: observedPID)
+            let looksLikeCrashSignal = LogLineRules.looksLikeCrashSignal(line)
+            let isTouchEventNoise = LogLineRules.isTouchEventNoise(line)
+            let timestampedPlainMessage = LogLineRules.isTimestampedPlainMessage(line)
+            let isLikelyDeveloperPrint = LogLineRules.isLikelyDeveloperPrint(line)
+
+            switch level {
+            case 0:
+                return isLikelyDeveloperPrint || timestampedPlainMessage || ((matchesProcess && matchesPID) && looksLikeCrashSignal)
+            case 1:
+                return isLikelyDeveloperPrint || timestampedPlainMessage || (((matchesProcess && matchesPID) || mentionsTarget) && !isTouchEventNoise)
+            case 2:
+                return isLikelyDeveloperPrint || timestampedPlainMessage || ((!isTouchEventNoise) && (matchesProcess || mentionsTarget || looksLikeCrashSignal))
+            default:
+                return true
+            }
+        }
+    }
+
     private func expectedExecutableName(app: URL) throws -> String {
         let infoPlist = app.appendingPathComponent("Info.plist")
         guard let data = FileManager.default.contents(atPath: infoPlist.path) else {
@@ -277,6 +397,23 @@ struct DevRunCommand: AsyncParsableCommand {
             return app.deletingPathExtension().lastPathComponent
         }
         return executable
+    }
+
+    private func expectedBundleIdentifier(app: URL) throws -> String {
+        let infoPlist = app.appendingPathComponent("Info.plist")
+        guard let data = FileManager.default.contents(atPath: infoPlist.path) else {
+            throw Console.Error("Could not read Info.plist at '\(infoPlist.path)'")
+        }
+
+        let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        guard let dict = plist as? [String: Any],
+              let bundleID = dict["CFBundleIdentifier"] as? String,
+              !bundleID.isEmpty
+        else {
+            throw Console.Error("Info.plist missing CFBundleIdentifier")
+        }
+
+        return bundleID
     }
 
     private func runXcrun(_ args: [String]) async throws -> String {
@@ -362,6 +499,49 @@ struct DevRunCommand: AsyncParsableCommand {
         }
     }
 
+    private func installedBundleIdentifiers(on client: ClientDevice) async throws -> [String] {
+        let temp = try TemporaryDirectory(name: "xtool-dev-apps")
+        let jsonURL = temp.url.appendingPathComponent("apps.json")
+
+        _ = try await runXcrun([
+            "devicectl", "device", "info", "apps",
+            "--device", client.udid,
+            "--json-output", jsonURL.path,
+            "--quiet",
+        ])
+
+        struct AppsJSON: Decodable {
+            struct ResultNode: Decodable {
+                struct AppNode: Decodable {
+                    let bundleIdentifier: String
+                }
+
+                let installedApps: [AppNode]
+            }
+
+            let result: ResultNode
+        }
+
+        let data = try Data(contentsOf: jsonURL)
+        let decoded = try JSONDecoder().decode(AppsJSON.self, from: data)
+        return decoded.result.installedApps.map(\.bundleIdentifier)
+    }
+
+    private func resolveInstalledBundleID(on client: ClientDevice, expectedBaseBundleID: String) async throws -> String? {
+        let installed = try await installedBundleIdentifiers(on: client)
+
+        if installed.contains(expectedBaseBundleID) {
+            return expectedBaseBundleID
+        }
+
+        let suffix = ".\(expectedBaseBundleID)"
+        let suffixMatches = installed.filter { $0.hasSuffix(suffix) }
+        if let prefixed = suffixMatches.first(where: { $0.hasPrefix("XTL-") }) {
+            return prefixed
+        }
+        return suffixMatches.first
+    }
+
     private func terminateStaleInstallProcesses(on client: ClientDevice) async throws {
         let pids = try await runningProcessIDs(on: client) { executablePath in
             executablePath.hasSuffix("/mobile_installation_proxy") || executablePath.hasSuffix("/installcoordination_proxy")
@@ -416,18 +596,27 @@ struct DevRunCommand: AsyncParsableCommand {
         throw Console.Error("Attach target process not running after \(timeoutSeconds)s")
     }
 
-    private func launch(bundleID: String, on client: ClientDevice) async throws -> LaunchResult {
+    private func launch(
+        bundleID: String,
+        on client: ClientDevice,
+        startStopped: Bool = false
+    ) async throws -> LaunchResult {
         let temp = try TemporaryDirectory(name: "xtool-dev-launch")
         let jsonURL = temp.url.appendingPathComponent("launch.json")
         let envJSON = "{\"OS_ACTIVITY_DT_MODE\":\"1\",\"NSUnbufferedIO\":\"YES\",\"CFLOG_FORCE_STDERR\":\"YES\",\"IDEPreferLogStreaming\":\"YES\"}"
 
-        _ = try await runXcrun([
+        var args = [
             "devicectl", "device", "process", "launch",
             "--device", client.udid,
             "--environment-variables", envJSON,
-            bundleID,
             "--json-output", jsonURL.path,
-        ])
+        ]
+        if startStopped {
+            args.append("--start-stopped")
+        }
+        args.append(bundleID)
+
+        _ = try await runXcrun(args)
 
         struct LaunchJSON: Decodable {
             struct ResultNode: Decodable {
@@ -457,31 +646,73 @@ struct DevRunCommand: AsyncParsableCommand {
         )
     }
 
-    private func launchWithConsole(bundleID: String, on client: ClientDevice, timeoutSeconds: Int) async throws -> (LaunchResult, ConsoleLaunchSession) {
-        let temp = try TemporaryDirectory(name: "xtool-dev-launch-console")
-        let jsonURL = temp.url.appendingPathComponent("launch.json")
-        let envJSON = "{\"OS_ACTIVITY_DT_MODE\":\"1\",\"NSUnbufferedIO\":\"YES\",\"CFLOG_FORCE_STDERR\":\"YES\",\"IDEPreferLogStreaming\":\"YES\"}"
-
+    private func launchWithConsole(
+        bundleID: String,
+        on client: ClientDevice,
+        executableName: String,
+        appName: String,
+        verbosity: Int,
+        timeoutSeconds: Int
+    ) async throws -> (LaunchResult, ConsoleLaunchSession) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         process.arguments = [
             "devicectl", "device", "process", "launch",
             "--device", client.udid,
-            "--environment-variables", envJSON,
-            bundleID,
-            "--json-output", jsonURL.path,
             "--console",
+            bundleID,
         ]
 
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
 
+        let observedProcess = LockIsolated<(pid: Int, name: String)?>(nil)
+        let pendingOutput = LockIsolated("")
+        let expectedNames: Set<String> = [
+            executableName,
+            appName,
+            executableName.replacingOccurrences(of: "-App", with: ""),
+            appName.replacingOccurrences(of: "-App", with: "")
+        ]
+        let policy = ConsoleOutputPolicy(expectedNames: expectedNames, bundleID: bundleID, verbosity: verbosity)
+
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
             if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                print(text, terminator: "")
+                if policy.level >= 1 {
+                    print(text, terminator: "")
+                }
+                pendingOutput.withValue { pending in
+                    pending += text
+                    while let lineBreakIndex = pending.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\0" }) {
+                        let line = String(pending[..<lineBreakIndex])
+                        var removalEnd = lineBreakIndex
+                        while removalEnd < pending.endIndex,
+                              pending[removalEnd] == "\n" || pending[removalEnd] == "\r" || pending[removalEnd] == "\0"
+                        {
+                            removalEnd = pending.index(after: removalEnd)
+                        }
+                        pending.removeSubrange(..<removalEnd)
+
+                        guard !line.isEmpty else { continue }
+
+                        let sender = policy.parseSender(from: line)
+
+                        if let sender, policy.isExpectedSender(sender) {
+                            observedProcess.withValue { current in
+                                if current == nil {
+                                    current = (pid: sender.pid, name: sender.name)
+                                }
+                            }
+                        }
+
+                        if policy.level == 0 && policy.shouldPrint(line: line, sender: sender, observedPID: observedProcess.value?.pid) {
+                            print(line)
+                        }
+                    }
+                }
             }
         }
 
@@ -494,33 +725,25 @@ struct DevRunCommand: AsyncParsableCommand {
 
         let start = Date()
         while Date().timeIntervalSince(start) < Double(timeoutSeconds) {
-            if FileManager.default.fileExists(atPath: jsonURL.path),
-               let data = try? Data(contentsOf: jsonURL)
-            {
-                struct LaunchJSON: Decodable {
-                    struct ResultNode: Decodable {
-                        struct ProcessNode: Decodable {
-                            let processIdentifier: Int
-                            let executable: String
-                        }
+            if let observed = observedProcess.value {
+                let result = LaunchResult(
+                    deviceIdentifier: client.udid,
+                    processIdentifier: observed.pid,
+                    executable: URL(fileURLWithPath: "/\(executableName)")
+                )
+                return (result, ConsoleLaunchSession(process: process, outputPipe: pipe))
+            }
 
-                        let deviceIdentifier: String
-                        let process: ProcessNode
-                    }
-
-                    let result: ResultNode
-                }
-
-                if let decoded = try? JSONDecoder().decode(LaunchJSON.self, from: data),
-                   let executableURL = URL(string: decoded.result.process.executable)
-                {
-                    let result = LaunchResult(
-                        deviceIdentifier: decoded.result.deviceIdentifier,
-                        processIdentifier: decoded.result.process.processIdentifier,
-                        executable: executableURL
-                    )
-                    return (result, ConsoleLaunchSession(process: process, outputPipe: pipe))
-                }
+            if let running = try await runningProcesses(on: client, where: { executablePath in
+                let appPathToken = "/\(appName).app/"
+                return executablePath.hasSuffix("/\(executableName)") || executablePath.contains(appPathToken)
+            }).first {
+                let result = LaunchResult(
+                    deviceIdentifier: client.udid,
+                    processIdentifier: running.pid,
+                    executable: URL(fileURLWithPath: running.executable)
+                )
+                return (result, ConsoleLaunchSession(process: process, outputPipe: pipe))
             }
 
             try await Task.sleep(nanoseconds: 200_000_000)
@@ -682,7 +905,11 @@ struct DevRunCommand: AsyncParsableCommand {
             do {
                 try await terminateProcess(on: client, pid: launchedProcessID)
                 print("Stopped app process (pid: \(launchedProcessID))")
+            } catch is CancellationError {
             } catch {
+                if String(describing: error).contains("CancellationError") {
+                    return
+                }
                 print("Warning: could not stop app process (pid: \(launchedProcessID)): \(error)")
             }
         }
@@ -708,18 +935,21 @@ struct DevRunCommand: AsyncParsableCommand {
         processIdentifier: Int,
         localExecutable: URL,
         verbosity: Int,
+        continueOnAttach: Bool = false,
         onAttached: @escaping @Sendable () -> Void = {}
     ) async throws {
         guard FileManager.default.fileExists(atPath: localExecutable.path) else {
             throw Console.Error("Local executable not found at '\(localExecutable.path)'")
         }
 
+        let attachCommand = "device process attach -p \(processIdentifier)"
+
         let command = [
             "xcrun", "lldb", "-Q",
             "-o", shellQuote("platform select remote-ios"),
             "-o", shellQuote("device select \(deviceIdentifier)"),
             "-o", shellQuote("target create \(localExecutable.path)"),
-            "-o", shellQuote("device process attach -c -p \(processIdentifier)"),
+            "-o", shellQuote(attachCommand),
             "-o", shellQuote("process handle SIGSTOP -p true -s false -n false"),
             "-o", shellQuote("target stop-hook add -o \"thread backtrace all\""),
         ].joined(separator: " ")
@@ -736,6 +966,7 @@ struct DevRunCommand: AsyncParsableCommand {
 
         let outputData = LockIsolated(Data())
         let sawAttachSuccess = LockIsolated(false)
+        let sentContinue = LockIsolated(false)
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
@@ -748,13 +979,26 @@ struct DevRunCommand: AsyncParsableCommand {
 
             outputData.withValue { value in
                 value.append(data)
+                let output = String(decoding: value, as: UTF8.self)
                 if !sawAttachSuccess.value {
-                    let output = String(decoding: value, as: UTF8.self)
                     if output.contains("Process \(processIdentifier) is running.")
                         || output.contains("Process \(processIdentifier) stopped")
                         || output.contains("thread #1, stop reason")
                     {
                         sawAttachSuccess.withValue { $0 = true }
+                    }
+                }
+
+                if !sentContinue.value {
+                    let isStopped = output.contains("Process \(processIdentifier) stopped")
+                        || output.contains("stop reason = signal SIGSTOP")
+                    if isStopped {
+                        sentContinue.withValue { $0 = true }
+                        if verbosity >= 1 {
+                            print("Continuing app after debugger attach...")
+                        }
+                        let continueCommand = Data("process continue\n".utf8)
+                        try? stdinPipe.fileHandleForWriting.write(contentsOf: continueCommand)
                     }
                 }
             }
@@ -840,28 +1084,9 @@ struct DevRunCommand: AsyncParsableCommand {
             _ = syslog_relay_client_free(rawClient)
         }
 
-        func parseSender(from line: String) -> (name: String, pid: Int)? {
-            guard let bracketOpen = line.lastIndex(of: "["),
-                  let bracketClose = line[bracketOpen...].firstIndex(of: "]"),
-                  bracketClose > bracketOpen
-            else {
-                return nil
-            }
-
-            let pidText = line[line.index(after: bracketOpen)..<bracketClose]
-            guard let pid = Int(pidText) else { return nil }
-
-            let prefix = line[..<bracketOpen]
-            guard let nameStart = prefix.lastIndex(of: " ") else { return nil }
-            let rawName = prefix[prefix.index(after: nameStart)...]
-            let name = rawName.split(separator: "(", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? String(rawName)
-            guard !name.isEmpty else { return nil }
-
-            return (name, pid)
-        }
-
         let level = max(0, min(verbosity, 3))
         print("Streaming debug logs (level: \(level), Ctrl+C to stop)...")
+        let targetNames: Set<String> = [processName]
 
         var pending = ""
         var buffer = [CChar](repeating: 0, count: 4096)
@@ -896,26 +1121,13 @@ struct DevRunCommand: AsyncParsableCommand {
 
                 let selectedPID = processIdentifier.value
                 let selectedBundleID = bundleID.value
-                let sender = parseSender(from: line)
+                let sender = LogLineRules.parseSender(from: line)
 
                 let matchesProcess = sender?.name == processName
                 let matchesPID = selectedPID.map { sender?.pid == $0 } ?? true
-                let mentionsTarget = line.localizedCaseInsensitiveContains(processName)
-                    || (selectedBundleID.map { line.localizedCaseInsensitiveContains($0) } ?? false)
-                    || (selectedPID.map { line.contains("[\($0)]") || line.contains(" \($0) ") || line.contains("\($0):") } ?? false)
-                let looksLikeCrashSignal = line.localizedCaseInsensitiveContains("fatal error")
-                    || line.localizedCaseInsensitiveContains("uncaught exception")
-                    || line.localizedCaseInsensitiveContains("terminating app")
-                    || line.localizedCaseInsensitiveContains("exception type")
-                    || line.localizedCaseInsensitiveContains("crash")
-                    || line.localizedCaseInsensitiveContains("abort")
-
-                let isTouchEventNoise = line.localizedCaseInsensitiveContains("UIEvent")
-                    || line.localizedCaseInsensitiveContains("Touch:")
-                    || line.localizedCaseInsensitiveContains("systemGestureStateChange")
-                    || line.localizedCaseInsensitiveContains("Sending UIEvent")
-                    || line.localizedCaseInsensitiveContains("peekAppEvent")
-                    || line.localizedCaseInsensitiveContains("TX focusApplication")
+                let mentionsTarget = LogLineRules.mentionsTarget(line: line, names: targetNames, bundleID: selectedBundleID, pid: selectedPID)
+                let looksLikeCrashSignal = LogLineRules.looksLikeCrashSignal(line)
+                let isTouchEventNoise = LogLineRules.isTouchEventNoise(line)
 
                 if isTouchEventNoise && level < 3 {
                     continue
@@ -976,29 +1188,101 @@ struct DevRunCommand: AsyncParsableCommand {
 
         do {
             let executableName = try expectedExecutableName(app: output)
+            let baseBundleID = try expectedBundleIdentifier(app: output)
             let appName = output.deletingPathExtension().lastPathComponent
+            let existingBundleID = try? await resolveInstalledBundleID(on: client, expectedBaseBundleID: baseBundleID)
+
+            if lldbLaunch && !attach {
+                throw Console.Error("--lldb-launch requires debugger attach; remove --no-attach")
+            }
 
             if logs {
-                print("Streaming app console logs (Ctrl+C to stop)...")
+                print("Log streaming enabled (Ctrl+C to stop)...")
             }
 
             try await terminateStaleInstallProcesses(on: client)
             try await terminateExistingProcessIfNeeded(on: client, expectedExecutable: executableName, appName: appName)
 
-            let bundleID: String
+            var bundleID: String?
             let launchResult: LaunchResult
-            bundleID = try await withTimeout(seconds: launchTimeout, operationName: "Install") {
-                try await installer.install(app: output, timeout: TimeInterval(launchTimeout))
+            let installResult = LockIsolated<Result<String, Error>?>(nil)
+            DispatchQueue.global(qos: .userInitiated).async {
+                Task {
+                    do {
+                        let installedBundleID = try await installer.install(app: output, timeout: TimeInterval(launchTimeout))
+                        installResult.withValue { $0 = .success(installedBundleID) }
+                    } catch {
+                        installResult.withValue { $0 = .failure(error) }
+                    }
+                }
+            }
+
+            let installStart = Date()
+            var fallbackBundleID: String?
+            while Date().timeIntervalSince(installStart) < Double(launchTimeout) {
+                if let result = installResult.value {
+                    switch result {
+                    case .success(let installedBundleID):
+                        bundleID = installedBundleID
+                    case .failure(let error):
+                        throw error
+                    }
+                    fallbackBundleID = nil
+                    break
+                }
+
+                let status = installDelegate.currentStatus()
+                let isVerifying100 = status.stage == "Verifying" && (status.progressPercent ?? 0) >= 100
+                let verifyingStallSeconds = status.updatedAt.map { Date().timeIntervalSince($0) } ?? 0
+
+                if isVerifying100 && verifyingStallSeconds >= 8 {
+                    if let resolved = existingBundleID {
+                        print("\nInstall appears complete but callback stalled after Verify; continuing with resolved bundle ID: \(resolved)")
+                        fallbackBundleID = resolved
+                        break
+                    }
+                }
+
+                usleep(500_000)
+            }
+
+            if let fallbackBundleID {
+                bundleID = fallbackBundleID
+            } else if let result = installResult.value {
+                switch result {
+                case .success(let installedBundleID):
+                    bundleID = installedBundleID
+                case .failure(let error):
+                    throw error
+                }
+            } else {
+                throw Console.Error("Install timed out after \(launchTimeout)s")
+            }
+
+            guard let bundleID else {
+                throw Console.Error("Install did not produce a bundle identifier")
             }
             selectedBundleID.withValue { $0 = bundleID }
+            print()
             print("Installed app bundle ID: \(bundleID)")
             print("Launching app on device...")
-            if logs {
+            if logs && !lldbLaunch {
                 let launched = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
-                    try await launchWithConsole(bundleID: bundleID, on: client, timeoutSeconds: launchTimeout)
+                    try await launchWithConsole(
+                        bundleID: bundleID,
+                        on: client,
+                        executableName: executableName,
+                        appName: appName,
+                        verbosity: verbose,
+                        timeoutSeconds: launchTimeout
+                    )
                 }
                 launchResult = launched.0
                 consoleSession = launched.1
+            } else if lldbLaunch {
+                launchResult = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
+                    try await launch(bundleID: bundleID, on: client, startStopped: true)
+                }
             } else {
                 launchResult = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
                     try await launch(bundleID: bundleID, on: client)
@@ -1007,6 +1291,23 @@ struct DevRunCommand: AsyncParsableCommand {
             print("Launched \(launchResult.executable.lastPathComponent) (pid: \(launchResult.processIdentifier))")
             launchedProcessID = launchResult.processIdentifier
             selectedLogPID.withValue { $0 = launchResult.processIdentifier }
+
+            if logs && consoleSession == nil {
+                logTask = Task {
+                    do {
+                        try await streamLogs(
+                            on: client,
+                            processName: launchResult.executable.lastPathComponent,
+                            processIdentifier: selectedLogPID,
+                            bundleID: selectedBundleID,
+                            verbosity: verbose
+                        )
+                    } catch is CancellationError {
+                    } catch {
+                        print("Log stream ended: \(error)")
+                    }
+                }
+            }
 
             if attach {
                 let localExecutable = output.appendingPathComponent(launchResult.executable.lastPathComponent)
@@ -1019,6 +1320,7 @@ struct DevRunCommand: AsyncParsableCommand {
                             processIdentifier: launchResult.processIdentifier,
                             localExecutable: localExecutable,
                             verbosity: verbose,
+                            continueOnAttach: lldbLaunch,
                             onAttached: {
                                 crashTracerAttached.withValue { $0 = true }
                             }
