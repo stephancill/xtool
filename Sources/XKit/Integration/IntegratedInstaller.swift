@@ -201,7 +201,7 @@ public actor IntegratedInstaller {
     }
 
     @discardableResult
-    public func install(app: URL) async throws -> String {
+    public func install(app: URL, timeout: TimeInterval? = nil) async throws -> String {
         try await self.updateStage(to: "Unpacking app", initialProgress: nil)
 
         let _tempDir = try TemporaryDirectory(name: "staging")
@@ -304,6 +304,7 @@ public actor IntegratedInstaller {
         let appInstaller = AppInstaller(ipa: ipa, udid: udid, connectionPreferences: .init(lookupMode: lookupMode))
         self.appInstaller = appInstaller
         try await appInstaller.install(
+            timeout: timeout,
             progress: { stage in
                 self.queueUpdateTask {
                     $0.updateStageIgnoringCancellation(to: stage.displayName)

@@ -13,6 +13,7 @@ public final class IPAUploader: Sendable {
 
     public enum Error: Swift.Error {
         case unexpectedSymlink(at: URL)
+        case writeFailed
     }
 
     private static let packagePath = URL(fileURLWithPath: "/PublicStaging")
@@ -56,8 +57,11 @@ public final class IPAUploader: Sendable {
             let bufSize = buf.count
             var bufWritten = 0
             while bufWritten < bufSize {
-                // not sure if rewriting the same buf is a bug but ideviceinstaller does it this way
-                let written = try destFile.write(buf)
+                let remaining = buf.dropFirst(bufWritten)
+                let written = try destFile.write(remaining)
+                guard written > 0 else {
+                    throw Error.writeFailed
+                }
                 bufWritten += written
                 totalWritten += written
                 progress(Double(totalWritten) / sizeDouble)
