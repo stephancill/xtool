@@ -23,12 +23,34 @@ struct LaunchCommand: AsyncParsableCommand {
         )
     ) var args: [String] = []
 
+    private func debugserverUnavailableMessage(for connection: Connection) async -> String {
+        let productVersion = try? await connection.productVersion()
+        let majorVersion = productVersion?
+            .split(separator: ".")
+            .first
+            .flatMap { Int($0) }
+        if let majorVersion, majorVersion >= 17 {
+            let versionSuffix = productVersion.map { " on iOS \($0)" } ?? ""
+            return "Debugserver is unavailable over lockdownd\(versionSuffix). This device likely requires a trusted CoreDevice/remoted tunnel instead of the legacy lockdown debugserver service, even when a personalized developer disk image is mounted."
+        }
+
+        return "Debugserver is unavailable on this device. A developer disk image likely is not mounted."
+    }
+
     func run() async throws {
         let client = try await connectionOptions.client()
 
+        #if !os(macOS)
+        if client.connectionType == .network, client.device == nil {
+            _ = try PyMobileDevice3NetworkBridge.launch(bundleID: bundleID, udid: client.udid, arguments: args)
+            print("Launched \(bundleID) over network tunnel")
+            return
+        }
+        #endif
+
         let connection = try await Connection.connection(
             forUDID: client.udid,
-            preferences: .init(lookupMode: .only(client.connectionType)),
+            preferences: .init(lookupMode: client.lookupMode),
             progress: { _ in }
         )
 
@@ -40,28 +62,16 @@ struct LaunchCommand: AsyncParsableCommand {
             throw Console.Error("Could not find an installed app with bundle ID '\(bundleID)'")
         }
 
-        struct AppInfo: Decodable {
-            let container: String?
-
-            enum CodingKeys: String, CodingKey {
-                case container = "Container"
-            }
-        }
-        let appInfo = try installProxy.lookup(
-            resultType: AppInfo.self,
-            apps: [bundleID],
-            options: .init(
-                applicationType: "Any",
-                returnAttributes: ["CFBundleIdentifier", "Container"]
-            )
-        )
-        guard let workingDirectory = appInfo[bundleID]?.container else {
-            throw Console.Error("Could not determine app container for '\(bundleID)'")
-        }
+        let workingDirectory = executable.deletingLastPathComponent().path
 
         print("Launching \(executable.lastPathComponent)...")
 
-        let debugserver: DebugserverClient = try await connection.startClient(sendEscrowBag: true)
+        let debugserver: DebugserverClient
+        do {
+            debugserver = try await connection.startClient(sendEscrowBag: true)
+        } catch let error as LockdownClient.Error where error == .invalidService {
+            throw Console.Error(await debugserverUnavailableMessage(for: connection))
+        }
         guard debugserver_client_set_receive_params(debugserver.raw, { 0 }, 250) == DEBUGSERVER_E_SUCCESS else {
             throw Console.Error("Launch failed (!set_receive_params)")
         }
@@ -70,13 +80,8 @@ struct LaunchCommand: AsyncParsableCommand {
         } catch {
             throw Console.Error("Launch failed at QSetMaxPacketSize: \(error)")
         }
-        let workingDirResponse: Data
-        do {
-            workingDirResponse = try debugserver.send(command: "QSetWorkingDir:", arguments: [workingDirectory])
-        } catch {
-            throw Console.Error("Launch failed at QSetWorkingDir: \(error)")
-        }
-        guard workingDirResponse == Data("OK".utf8) else {
+        let workingDirResponse = try? debugserver.send(command: "QSetWorkingDir:", arguments: [workingDirectory])
+        if let workingDirResponse, workingDirResponse != Data("OK".utf8) {
             throw Console.Error("Launch failed (!QSetWorkingDir)")
         }
 

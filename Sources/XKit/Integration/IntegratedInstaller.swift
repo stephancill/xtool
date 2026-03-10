@@ -49,6 +49,7 @@ public actor IntegratedInstaller {
     let lookupMode: LookupMode
     let auth: DeveloperAPIAuthData
     let configureDevice: Bool
+    let preferredDeviceName: String?
     public weak var delegate: IntegratedInstallerDelegate?
 
     @Dependency(\.zipCompressor) private var compressor
@@ -106,14 +107,113 @@ public actor IntegratedInstaller {
         lookupMode: LookupMode,
         auth: DeveloperAPIAuthData,
         configureDevice: Bool,
+        preferredDeviceName: String? = nil,
         delegate: IntegratedInstallerDelegate
     ) {
         self.udid = udid
         self.lookupMode = lookupMode
         self.auth = auth
         self.configureDevice = configureDevice
+        self.preferredDeviceName = preferredDeviceName
         self.delegate = delegate
     }
+
+    private var usesCoreDeviceNetworkInstallFallback: Bool {
+        #if os(macOS)
+        lookupMode == .only(.network) && !configureDevice && FileManager.default.isExecutableFile(atPath: "/usr/bin/xcrun")
+        #else
+        false
+        #endif
+    }
+
+    private var usesPyMobileDeviceNetworkInstallFallback: Bool {
+        #if !os(macOS)
+        lookupMode == .only(.network) && !configureDevice
+        #else
+        false
+        #endif
+    }
+
+    #if os(macOS)
+    private func coreDeviceDeviceName() throws -> String? {
+        struct DeviceList: Decodable {
+            struct ResultNode: Decodable {
+                let devices: [DeviceNode]
+            }
+
+            struct DeviceNode: Decodable {
+                struct DeviceProperties: Decodable {
+                    let name: String?
+                }
+
+                struct HardwareProperties: Decodable {
+                    let udid: String?
+                }
+
+                let deviceProperties: DeviceProperties?
+                let hardwareProperties: HardwareProperties?
+            }
+
+            let result: ResultNode
+        }
+
+        let jsonURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xtool-coredevice-device-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: jsonURL) }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        process.arguments = ["devicectl", "list", "devices", "--json-output", jsonURL.path, "--quiet"]
+        let outputPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            return nil
+        }
+
+        let data = try Data(contentsOf: jsonURL)
+        let decoded = try JSONDecoder().decode(DeviceList.self, from: data)
+        return decoded.result.devices.first(where: { $0.hardwareProperties?.udid == udid })?.deviceProperties?.name
+    }
+
+    private func installViaCoreDevice(app: URL, timeout: TimeInterval?) throws {
+        let jsonURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xtool-coredevice-install-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: jsonURL) }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        let outputPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
+
+        var arguments = [
+            "devicectl", "device", "install", "app",
+            "--device", udid,
+            "--json-output", jsonURL.path,
+            "--quiet",
+            app.path,
+        ]
+        if let timeout, timeout > 0 {
+            arguments.insert(contentsOf: ["--timeout", String(Int(timeout))], at: 3)
+        }
+        process.arguments = arguments
+
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let details = String(data: outputPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NSError(
+                domain: "IntegratedInstaller",
+                code: Int(process.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: details?.isEmpty == false ? details! : "CoreDevice app install failed"]
+            )
+        }
+    }
+    #endif
 
     private func performWithRecovery<T>(
         repeatAfter: TimeInterval = 0.1,
@@ -236,31 +336,42 @@ public actor IntegratedInstaller {
 
         try await updateStage(to: "Preparing device")
 
-        // TODO: Maybe use `Connection` here instead of creating the lockdown
-        // client manually?
-        let device = try Device(udid: udid, lookupMode: lookupMode)
-
-        try await updateProgress(to: configureDevice ? 1/3 : 1/2)
-
-        // we can't reuse any previously created client because we need to perform a handshake this time
-        let lockdownClient = try await performWithRecovery {
-            try LockdownClient(
-                device: device,
-                label: LockdownClient.installerLabel,
-                performHandshake: true
-            )
-        }
-
-        let deviceName = try lockdownClient.deviceName()
-
-        let pairingKeys: Data? = if configureDevice {
-            try await fetchPairingKeys(with: lockdownClient)
+        let deviceName: String
+        if usesCoreDeviceNetworkInstallFallback || usesPyMobileDeviceNetworkInstallFallback {
+            try await updateProgress(to: 1)
+            #if os(macOS)
+            let resolvedDeviceName = try coreDeviceDeviceName()
+            deviceName = preferredDeviceName ?? resolvedDeviceName ?? udid
+            #else
+            deviceName = preferredDeviceName ?? udid
+            #endif
         } else {
-            nil
-        }
-        _ = pairingKeys
+            // TODO: Maybe use `Connection` here instead of creating the lockdown
+            // client manually?
+            let device = try Device(udid: udid, lookupMode: lookupMode)
 
-        try await updateProgress(to: 1)
+            try await updateProgress(to: configureDevice ? 1/3 : 1/2)
+
+            // we can't reuse any previously created client because we need to perform a handshake this time
+            let lockdownClient = try await performWithRecovery {
+                try LockdownClient(
+                    device: device,
+                    label: LockdownClient.installerLabel,
+                    performHandshake: true
+                )
+            }
+
+            deviceName = try lockdownClient.deviceName()
+
+            let pairingKeys: Data? = if configureDevice {
+                try await fetchPairingKeys(with: lockdownClient)
+            } else {
+                nil
+            }
+            _ = pairingKeys
+
+            try await updateProgress(to: 1)
+        }
 
         let context = try SigningContext(
             auth: auth,
@@ -288,30 +399,49 @@ public actor IntegratedInstaller {
             }
         )
 
-        try await self.updateStage(to: "Packaging", initialProgress: nil)
-
-        let ipa = try await compressor.compress(
-            directory: payload,
-            progress: { progress in
-                self.queueUpdateTask {
-                    $0.updateProgressIgnoringCancellation(to: progress)
-                }
+        if usesCoreDeviceNetworkInstallFallback || usesPyMobileDeviceNetworkInstallFallback {
+            try await self.updateStage(to: "Installing", initialProgress: nil)
+            try await self.updateProgress(to: 0)
+            #if os(macOS)
+            if usesCoreDeviceNetworkInstallFallback {
+                try installViaCoreDevice(app: appDir, timeout: timeout)
+            } else {
+                preconditionFailure("Unexpected fallback mode on macOS")
             }
-        )
-
-        try await self.updateProgress(to: 1)
-
-        let appInstaller = AppInstaller(ipa: ipa, udid: udid, connectionPreferences: .init(lookupMode: lookupMode))
-        self.appInstaller = appInstaller
-        try await appInstaller.install(
-            timeout: timeout,
-            progress: { stage in
-                self.queueUpdateTask {
-                    $0.updateStageIgnoringCancellation(to: stage.displayName)
-                    $0.updateProgressIgnoringCancellation(to: stage.displayProgress)
-                }
+            #else
+            if usesPyMobileDeviceNetworkInstallFallback {
+                try PyMobileDevice3NetworkBridge.install(app: appDir, udid: udid, timeout: timeout)
+            } else {
+                preconditionFailure("Unexpected fallback mode on non-macOS platform")
             }
-        )
+            #endif
+            try await self.updateProgress(to: 1)
+        } else {
+            try await self.updateStage(to: "Packaging", initialProgress: nil)
+
+            let ipa = try await compressor.compress(
+                directory: payload,
+                progress: { progress in
+                    self.queueUpdateTask {
+                        $0.updateProgressIgnoringCancellation(to: progress)
+                    }
+                }
+            )
+
+            try await self.updateProgress(to: 1)
+
+            let appInstaller = AppInstaller(ipa: ipa, udid: udid, connectionPreferences: .init(lookupMode: lookupMode))
+            self.appInstaller = appInstaller
+            try await appInstaller.install(
+                timeout: timeout,
+                progress: { stage in
+                    self.queueUpdateTask {
+                        $0.updateStageIgnoringCancellation(to: stage.displayName)
+                        $0.updateProgressIgnoringCancellation(to: stage.displayProgress)
+                    }
+                }
+            )
+        }
         return bundleID
     }
 

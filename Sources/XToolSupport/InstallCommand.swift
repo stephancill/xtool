@@ -25,9 +25,10 @@ struct InstallCommand: AsyncParsableCommand {
         let installDelegate = XToolInstallerDelegate()
         let installer = IntegratedInstaller(
             udid: client.udid,
-            lookupMode: .only(client.connectionType),
+            lookupMode: client.lookupMode,
             auth: try token.authData(),
             configureDevice: false,
+            preferredDeviceName: client.deviceName,
             delegate: installDelegate
         )
 

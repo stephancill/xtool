@@ -9,6 +9,14 @@
 import Foundation
 import SwiftyMobileDevice
 
+public struct MountedDeveloperImage: Decodable, Sendable {
+    public let signature: [Data]?
+
+    enum CodingKeys: String, CodingKey {
+        case signature = "ImageSignature"
+    }
+}
+
 private struct Weak<T: AnyObject> {
     weak var value: T?
     init(_ value: T) { self.value = value }
@@ -135,6 +143,15 @@ public actor Connection {
 
     public func startClient<T: LockdownService>(_ type: T.Type = T.self, sendEscrowBag: Bool = false) throws -> T {
         try .init(device: device, service: .init(client: client, type: type, sendEscrowBag: sendEscrowBag))
+    }
+
+    public func productVersion() throws -> String {
+        try client.value(ofType: String.self, forDomain: nil, key: "ProductVersion")
+    }
+
+    public func mountedDeveloperImage() throws -> MountedDeveloperImage {
+        try startClient(MobileImageMounterClient.self)
+            .lookup(imageType: "Developer", resultType: MountedDeveloperImage.self)
     }
 
 }

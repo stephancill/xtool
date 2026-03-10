@@ -7,7 +7,11 @@ import XUtils
 import SwiftyMobileDevice
 import libimobiledevice
 import ConcurrencyExtras
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 struct PackOperation {
     struct BuildOptions: ParsableArguments {
@@ -417,6 +421,10 @@ struct DevRunCommand: AsyncParsableCommand {
     }
 
     private func runXcrun(_ args: [String]) async throws -> String {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/xcrun") else {
+            throw Console.Error("xcrun is unavailable on this host")
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         process.arguments = args
@@ -445,6 +453,137 @@ struct DevRunCommand: AsyncParsableCommand {
         }
 
         return capturedOutput()
+    }
+
+    private var supportsXcodeDeviceCtl: Bool {
+        FileManager.default.isExecutableFile(atPath: "/usr/bin/xcrun")
+    }
+
+    private func debugserverUnavailableMessage(for connection: Connection) async -> String {
+        let productVersion = try? await connection.productVersion()
+        let majorVersion = productVersion?
+            .split(separator: ".")
+            .first
+            .flatMap { Int($0) }
+        if let majorVersion, majorVersion >= 17 {
+            let versionSuffix = productVersion.map { " on iOS \($0)" } ?? ""
+            return "Debugserver is unavailable over lockdownd\(versionSuffix). This device likely requires a trusted CoreDevice/remoted tunnel instead of the legacy lockdown debugserver service, even when a personalized developer disk image is mounted."
+        }
+
+        return "Debugserver is unavailable on this device. A developer disk image likely is not mounted."
+    }
+
+    private func launchDirect(bundleID: String, on client: ClientDevice) async throws -> LaunchResult {
+        let connection = try await Connection.connection(
+            forUDID: client.udid,
+            preferences: .init(lookupMode: client.lookupMode),
+            progress: { _ in }
+        )
+
+        let installProxy: InstallationProxyClient = try await connection.startClient()
+        let executable: URL
+        do {
+            executable = try installProxy.executable(forBundleID: bundleID)
+        } catch {
+            throw Console.Error("Could not find an installed app with bundle ID '\(bundleID)'")
+        }
+
+        let workingDirectory = executable.deletingLastPathComponent().path
+
+        let debugserver: DebugserverClient
+        do {
+            debugserver = try await connection.startClient(sendEscrowBag: true)
+        } catch let error as LockdownClient.Error where error == .invalidService {
+            throw Console.Error(await debugserverUnavailableMessage(for: connection))
+        }
+        guard debugserver_client_set_receive_params(debugserver.raw, { 0 }, 250) == DEBUGSERVER_E_SUCCESS else {
+            throw Console.Error("Launch failed (!set_receive_params)")
+        }
+        do {
+            _ = try debugserver.send(command: "QSetMaxPacketSize:", arguments: ["1024"])
+        } catch {
+            throw Console.Error("Launch failed at QSetMaxPacketSize: \(error)")
+        }
+        let workingDirResponse = try? debugserver.send(command: "QSetWorkingDir:", arguments: [workingDirectory])
+        if let workingDirResponse, workingDirResponse != Data("OK".utf8) {
+            throw Console.Error("Launch failed (!QSetWorkingDir)")
+        }
+
+        var cArgs: [UnsafeMutablePointer<Int8>?] = [strdup(executable.path)]
+        defer { cArgs.forEach { $0.map { free($0) } } }
+
+        var rawLaunchResponse: UnsafeMutablePointer<Int8>?
+        let launchError = debugserver_client_set_argv(
+            debugserver.raw,
+            Int32(cArgs.count),
+            &cArgs,
+            &rawLaunchResponse
+        )
+
+        let launchResponse: String?
+        if let rawLaunchResponse {
+            launchResponse = String(cString: rawLaunchResponse)
+            free(rawLaunchResponse)
+        } else {
+            launchResponse = nil
+        }
+
+        guard launchError == DEBUGSERVER_E_SUCCESS || launchResponse != nil else {
+            throw Console.Error("Launch failed (!set_argv)")
+        }
+
+        if let launchResponse, launchResponse != "OK" {
+            throw Console.Error("Launch failed (\(launchResponse))")
+        }
+
+        let launchSuccessResponse: Data
+        do {
+            launchSuccessResponse = try debugserver.send(command: "qLaunchSuccess", arguments: [])
+        } catch {
+            throw Console.Error("Launch failed at qLaunchSuccess: \(error)")
+        }
+        guard launchSuccessResponse == Data("OK".utf8) else {
+            throw Console.Error("Launch failed (!qLaunchSuccess)")
+        }
+        do {
+            try debugserver.send(command: "D", arguments: [])
+        } catch {
+            throw Console.Error("Launch failed at detach: \(error)")
+        }
+
+        let pid = (try? await withTimeout(seconds: 10, operationName: "Direct launch PID resolution") {
+            while true {
+                let installProxy: InstallationProxyClient = try await connection.startClient()
+                struct ProcessInfo: Decodable {
+                    let pid: Int?
+
+                    enum CodingKeys: String, CodingKey {
+                        case pid = "PID"
+                    }
+                }
+
+                let result = try installProxy.lookup(
+                    resultType: ProcessInfo.self,
+                    apps: [bundleID],
+                    options: .init(
+                        applicationType: "Any",
+                        returnAttributes: ["CFBundleIdentifier", "PID"]
+                    )
+                )
+
+                if let pid = result[bundleID]?.pid, pid > 0 {
+                    return pid
+                }
+
+                try await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }) ?? 0
+
+        return .init(
+            deviceIdentifier: client.udid,
+            processIdentifier: pid,
+            executable: executable
+        )
     }
 
     private func runningProcessIDs(on client: ClientDevice, executableName: String, appName: String) async throws -> [Int] {
@@ -753,7 +892,7 @@ struct DevRunCommand: AsyncParsableCommand {
         if process.isRunning {
             process.terminate()
             if process.isRunning {
-                Darwin.kill(process.processIdentifier, SIGKILL)
+                kill(process.processIdentifier, SIGKILL)
             }
         }
         throw Console.Error("Launch timed out after \(timeoutSeconds)s (console mode)")
@@ -800,7 +939,7 @@ struct DevRunCommand: AsyncParsableCommand {
                         usleep(50_000)
                     }
                     if process.isRunning {
-                        Darwin.kill(process.processIdentifier, SIGKILL)
+                        kill(process.processIdentifier, SIGKILL)
                         for _ in 0..<20 where process.isRunning {
                             usleep(50_000)
                         }
@@ -835,8 +974,8 @@ struct DevRunCommand: AsyncParsableCommand {
 
         let signalReceived = LockIsolated(false)
         let signalQueue = DispatchQueue(label: "xtool.attach.signals")
-        let previousSIGTERM = Darwin.signal(SIGTERM, SIG_IGN)
-        let previousSIGINT = Darwin.signal(SIGINT, SIG_IGN)
+        let previousSIGTERM = signal(SIGTERM, SIG_IGN)
+        let previousSIGINT = signal(SIGINT, SIG_IGN)
         let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: signalQueue)
         let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: signalQueue)
         let terminateAttach: @Sendable () -> Void = {
@@ -844,7 +983,7 @@ struct DevRunCommand: AsyncParsableCommand {
             if process.isRunning {
                 process.terminate()
                 if process.isRunning {
-                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    kill(process.processIdentifier, SIGKILL)
                 }
             }
         }
@@ -855,8 +994,8 @@ struct DevRunCommand: AsyncParsableCommand {
         defer {
             sigtermSource.cancel()
             sigintSource.cancel()
-            _ = Darwin.signal(SIGTERM, previousSIGTERM)
-            _ = Darwin.signal(SIGINT, previousSIGINT)
+            _ = signal(SIGTERM, previousSIGTERM)
+            _ = signal(SIGINT, previousSIGINT)
         }
 
         let start = Date()
@@ -935,7 +1074,7 @@ struct DevRunCommand: AsyncParsableCommand {
             if consoleSession.process.isRunning {
                 consoleSession.process.terminate()
                 if consoleSession.process.isRunning {
-                    Darwin.kill(consoleSession.process.processIdentifier, SIGKILL)
+                    kill(consoleSession.process.processIdentifier, SIGKILL)
                 }
             }
         }
@@ -1054,7 +1193,7 @@ struct DevRunCommand: AsyncParsableCommand {
             if process.isRunning {
                 process.terminate()
                 if process.isRunning {
-                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    kill(process.processIdentifier, SIGKILL)
                 }
             }
             process.waitUntilExit()
@@ -1113,8 +1252,12 @@ struct DevRunCommand: AsyncParsableCommand {
         bundleID: LockIsolated<String?>,
         verbosity: Int
     ) async throws {
+        guard let device = client.device else {
+            throw Console.Error("Log streaming requires a libimobiledevice device handle for the selected transport")
+        }
+
         var rawClient: syslog_relay_client_t?
-        let startError = syslog_relay_client_start_service(client.device.raw, &rawClient, "xtool")
+        let startError = syslog_relay_client_start_service(device.raw, &rawClient, "xtool")
         guard startError == SYSLOG_RELAY_E_SUCCESS, let rawClient else {
             throw Console.Error("Could not start syslog relay (\(startError.rawValue))")
         }
@@ -1210,9 +1353,10 @@ struct DevRunCommand: AsyncParsableCommand {
         let installDelegate = XToolInstallerDelegate()
         let installer = IntegratedInstaller(
             udid: client.udid,
-            lookupMode: .only(client.connectionType),
+            lookupMode: client.lookupMode,
             auth: try token.authData(),
             configureDevice: false,
+            preferredDeviceName: client.deviceName,
             delegate: installDelegate
         )
 
@@ -1229,18 +1373,32 @@ struct DevRunCommand: AsyncParsableCommand {
             let executableName = try expectedExecutableName(app: output)
             let baseBundleID = try expectedBundleIdentifier(app: output)
             let appName = output.deletingPathExtension().lastPathComponent
-            let existingBundleID = try? await resolveInstalledBundleID(on: client, expectedBaseBundleID: baseBundleID)
+            let existingBundleID = supportsXcodeDeviceCtl
+                ? (try? await resolveInstalledBundleID(on: client, expectedBaseBundleID: baseBundleID))
+                : nil
 
             if lldbLaunch && !attach {
                 throw Console.Error("--lldb-launch requires debugger attach; remove --no-attach")
             }
 
-            if logs {
+            if attach && !supportsXcodeDeviceCtl {
+                throw Console.Error("Debugger attach currently requires host xcrun/LLDB support")
+            }
+
+            let canUseSyslogRelay = client.device != nil
+            if logs && !canUseSyslogRelay {
+                print("Log streaming requested, but selected network transport does not expose a libimobiledevice device handle on this host. Continuing without log stream.")
+            }
+            let shouldStreamLogs = logs && canUseSyslogRelay
+
+            if shouldStreamLogs {
                 print("Log streaming enabled (Ctrl+C to stop)...")
             }
 
-            try await terminateStaleInstallProcesses(on: client)
-            try await terminateExistingProcessIfNeeded(on: client, expectedExecutable: executableName, appName: appName)
+            if supportsXcodeDeviceCtl {
+                try await terminateStaleInstallProcesses(on: client)
+                try await terminateExistingProcessIfNeeded(on: client, expectedExecutable: executableName, appName: appName)
+            }
 
             var bundleID: String?
             let launchResult: LaunchResult
@@ -1305,7 +1463,33 @@ struct DevRunCommand: AsyncParsableCommand {
             print()
             print("Installed app bundle ID: \(bundleID)")
             print("Launching app on device...")
-            if logs && !lldbLaunch && !attach {
+            if !supportsXcodeDeviceCtl {
+                if lldbLaunch {
+                    throw Console.Error("--lldb-launch currently requires host xcrun/devicectl support")
+                }
+                #if !os(macOS)
+                if client.connectionType == .network, client.device == nil {
+                    let remoteLaunch = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
+                        try await Task.detached(priority: .userInitiated) {
+                            try PyMobileDevice3NetworkBridge.launch(bundleID: bundleID, udid: client.udid)
+                        }.value
+                    }
+                    launchResult = .init(
+                        deviceIdentifier: client.udid,
+                        processIdentifier: remoteLaunch.pid ?? 0,
+                        executable: URL(fileURLWithPath: "/\(executableName)")
+                    )
+                } else {
+                    launchResult = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
+                        try await launchDirect(bundleID: bundleID, on: client)
+                    }
+                }
+                #else
+                launchResult = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
+                    try await launchDirect(bundleID: bundleID, on: client)
+                }
+                #endif
+            } else if logs && !lldbLaunch && !attach {
                 let launched = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
                     try await launchWithConsole(
                         bundleID: bundleID,
@@ -1327,11 +1511,15 @@ struct DevRunCommand: AsyncParsableCommand {
                     try await launch(bundleID: bundleID, on: client)
                 }
             }
-            print("Launched \(launchResult.executable.lastPathComponent) (pid: \(launchResult.processIdentifier))")
-            launchedProcessID = launchResult.processIdentifier
-            selectedLogPID.withValue { $0 = launchResult.processIdentifier }
+            if launchResult.processIdentifier > 0 {
+                print("Launched \(launchResult.executable.lastPathComponent) (pid: \(launchResult.processIdentifier))")
+                launchedProcessID = launchResult.processIdentifier
+                selectedLogPID.withValue { $0 = launchResult.processIdentifier }
+            } else {
+                print("Launched \(launchResult.executable.lastPathComponent)")
+            }
 
-            if logs && consoleSession == nil && !attach {
+            if shouldStreamLogs && consoleSession == nil && !attach {
                 logTask = Task {
                     do {
                         try await streamLogs(
@@ -1414,7 +1602,7 @@ struct DevRunCommand: AsyncParsableCommand {
                 }
             }
 
-            if logs && consoleSession == nil && attach {
+            if shouldStreamLogs && consoleSession == nil && attach {
                 logTask = Task {
                     do {
                         try await streamLogs(

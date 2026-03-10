@@ -1,7 +1,9 @@
 import Foundation
 import Dependencies
 import SystemPackage
+#if canImport(libunxip)
 import libunxip
+#endif
 import XKit // HTTPClient, stdoutSafe
 import PackLib // ToolRegistry
 
@@ -36,6 +38,7 @@ struct SDKBuilder {
                     """)
                 }
             } else {
+#if canImport(libunxip)
                 self = .xip(path)
                 let handle = try FileHandle(forReadingFrom: url)
                 defer { try? handle.close() }
@@ -48,6 +51,12 @@ struct SDKBuilder {
                     The file at '\(path)' does not appear to be a valid XIP file.
                     """)
                 }
+#else
+                throw Console.Error("""
+                XIP input at '\(path)' is not supported by this xtool build.
+                Rebuild xtool with libunxip enabled.
+                """)
+#endif
             }
         }
     }
@@ -358,6 +367,7 @@ struct SDKBuilder {
 
     // returns the number of files we actually want to keep,
     // useful for computing progress % during fs traversal
+#if canImport(libunxip)
     private func extractXIP(inputPath: String, outDir: String) async throws -> Int {
         let fd = try FileDescriptor.open(inputPath, .readOnly)
         defer { try? fd.close() }
@@ -422,6 +432,11 @@ struct SDKBuilder {
 
         return wanted
     }
+#else
+    private func extractXIP(inputPath: String, outDir: String) async throws -> Int {
+        throw Console.Error("XIP extraction is unavailable in this xtool build")
+    }
+#endif
 
     private static func isWanted(_ path: Substring) -> Bool {
         var components = path.split(separator: "/")[...]

@@ -19,6 +19,92 @@ let cSettings: [CSetting] = [
     .define("_GNU_SOURCE", .when(platforms: [.linux])),
 ]
 
+let disableUnxip = Context.environment["XTOOL_DISABLE_UNXIP"] == "1"
+let disableXADI = Context.environment["XTOOL_DISABLE_XADI"] == "1"
+
+let packageDependencies: [Package.Dependency] = [
+    .package(url: "https://github.com/xtool-org/xtool-core", .upToNextMinor(from: "1.4.0")),
+    .package(url: "https://github.com/xtool-org/SwiftyMobileDevice", .upToNextMinor(from: "1.5.0")),
+    .package(url: "https://github.com/xtool-org/zsign", .upToNextMinor(from: "1.7.0")),
+
+    .package(url: "https://github.com/apple/swift-system", from: "1.4.0"),
+    .package(url: "https://github.com/apple/swift-http-types", from: "1.3.1"),
+    .package(url: "https://github.com/apple/swift-certificates", from: "1.0.0"),
+    .package(url: "https://github.com/apple/swift-crypto", from: "3.9.1"),
+    .package(url: "https://github.com/apple/swift-argument-parser", from: "1.5.0"),
+    .package(url: "https://github.com/apple/swift-openapi-generator", from: "1.6.0"),
+    .package(url: "https://github.com/apple/swift-openapi-runtime", from: "1.0.0"),
+    .package(url: "https://github.com/apple/swift-openapi-urlsession", from: "1.0.0"),
+    .package(url: "https://github.com/apple/swift-nio", from: "2.77.0"),
+
+    .package(url: "https://github.com/swiftlang/swift-docc-plugin", from: "1.0.0"),
+
+    .package(url: "https://github.com/swift-server/async-http-client.git", from: "1.23.0"),
+    .package(url: "https://github.com/swift-server/swift-openapi-async-http-client", from: "1.0.0"),
+    .package(url: "https://github.com/vapor/websocket-kit.git", from: "2.15.0"),
+
+    .package(url: "https://github.com/pointfreeco/swift-concurrency-extras", from: "1.3.0"),
+    .package(url: "https://github.com/pointfreeco/swift-dependencies", from: "1.6.2"),
+
+    .package(url: "https://github.com/attaswift/BigInt", from: "5.5.0"),
+    .package(url: "https://github.com/mxcl/Version", from: "2.1.0"),
+    .package(url: "https://github.com/jpsim/Yams", from: "5.1.3"),
+
+    // TODO: just depend on tuist/XcodeProj instead
+    .package(url: "https://github.com/yonaskolb/XcodeGen", from: "2.43.0"),
+] + (disableUnxip ? [] : [
+    .package(url: "https://github.com/saagarjha/unxip", from: "3.2.0"),
+])
+
+let xToolSupportDependencies: [Target.Dependency] = [
+    "SwiftyMobileDevice",
+    "XKit",
+    "PackLib",
+    .product(name: "ArgumentParser", package: "swift-argument-parser"),
+    .product(name: "SystemPackage", package: "swift-system"),
+    .product(name: "NIOPosix", package: "swift-nio"),
+    .product(name: "Version", package: "Version"),
+] + (disableUnxip ? [] : [
+    .product(name: "libunxip", package: "unxip"),
+])
+
+let xKitDependencies: [Target.Dependency] = [
+    "DeveloperAPI",
+    "CXKit",
+    "XUtils",
+    .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
+    .product(name: "Dependencies", package: "swift-dependencies"),
+    .product(name: "SwiftyMobileDevice", package: "SwiftyMobileDevice"),
+    .product(name: "Zupersign", package: "zsign"),
+    .product(name: "SignerSupport", package: "xtool-core"),
+    .product(name: "ProtoCodable", package: "xtool-core"),
+    .product(name: "Superutils", package: "xtool-core"),
+    .product(name: "Crypto", package: "swift-crypto"),
+    .product(name: "_CryptoExtras", package: "swift-crypto"),
+    .product(name: "X509", package: "swift-certificates"),
+    .product(name: "BigInt", package: "BigInt"),
+    .product(name: "HTTPTypes", package: "swift-http-types"),
+    .product(name: "HTTPTypesFoundation", package: "swift-http-types"),
+    .product(name: "OpenAPIURLSession", package: "swift-openapi-urlsession"),
+    .product(
+        name: "OpenAPIAsyncHTTPClient",
+        package: "swift-openapi-async-http-client",
+        condition: .when(platforms: [.linux])
+    ),
+    .product(
+        name: "AsyncHTTPClient",
+        package: "async-http-client",
+        condition: .when(platforms: [.linux])
+    ),
+    .product(
+        name: "WebSocketKit",
+        package: "websocket-kit",
+        condition: .when(platforms: [.linux])
+    ),
+] + (disableXADI ? [] : [
+    .byName(name: "XADI", condition: .when(platforms: [.linux])),
+])
+
 let package = Package(
     name: "xtool",
     platforms: [
@@ -39,38 +125,7 @@ let package = Package(
             targets: ["xtool"]
         ),
     ],
-    dependencies: [
-        .package(url: "https://github.com/xtool-org/xtool-core", .upToNextMinor(from: "1.4.0")),
-        .package(url: "https://github.com/xtool-org/SwiftyMobileDevice", .upToNextMinor(from: "1.5.0")),
-        .package(url: "https://github.com/xtool-org/zsign", .upToNextMinor(from: "1.7.0")),
-
-        .package(url: "https://github.com/apple/swift-system", from: "1.4.0"),
-        .package(url: "https://github.com/apple/swift-http-types", from: "1.3.1"),
-        .package(url: "https://github.com/apple/swift-certificates", from: "1.0.0"),
-        .package(url: "https://github.com/apple/swift-crypto", from: "3.9.1"),
-        .package(url: "https://github.com/apple/swift-argument-parser", from: "1.5.0"),
-        .package(url: "https://github.com/apple/swift-openapi-generator", from: "1.6.0"),
-        .package(url: "https://github.com/apple/swift-openapi-runtime", from: "1.0.0"),
-        .package(url: "https://github.com/apple/swift-openapi-urlsession", from: "1.0.0"),
-        .package(url: "https://github.com/apple/swift-nio", from: "2.77.0"),
-
-        .package(url: "https://github.com/swiftlang/swift-docc-plugin", from: "1.0.0"),
-
-        .package(url: "https://github.com/swift-server/async-http-client.git", from: "1.23.0"),
-        .package(url: "https://github.com/swift-server/swift-openapi-async-http-client", from: "1.0.0"),
-        .package(url: "https://github.com/vapor/websocket-kit.git", from: "2.15.0"),
-
-        .package(url: "https://github.com/pointfreeco/swift-concurrency-extras", from: "1.3.0"),
-        .package(url: "https://github.com/pointfreeco/swift-dependencies", from: "1.6.2"),
-
-        .package(url: "https://github.com/attaswift/BigInt", from: "5.5.0"),
-        .package(url: "https://github.com/mxcl/Version", from: "2.1.0"),
-        .package(url: "https://github.com/jpsim/Yams", from: "5.1.3"),
-        .package(url: "https://github.com/saagarjha/unxip", from: "3.2.0"),
-
-        // TODO: just depend on tuist/XcodeProj instead
-        .package(url: "https://github.com/yonaskolb/XcodeGen", from: "2.43.0"),
-    ],
+    dependencies: packageDependencies,
     targets: [
         .systemLibrary(name: "XADI"),
         .target(
@@ -95,42 +150,9 @@ let package = Package(
         .target(name: "XUtils"),
         .target(
             name: "XKit",
-            dependencies: [
-                "DeveloperAPI",
-                "CXKit",
-                "XUtils",
-                .byName(name: "XADI", condition: .when(platforms: [.linux])),
-                .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
-                .product(name: "Dependencies", package: "swift-dependencies"),
-                .product(name: "SwiftyMobileDevice", package: "SwiftyMobileDevice"),
-                .product(name: "Zupersign", package: "zsign"),
-                .product(name: "SignerSupport", package: "xtool-core"),
-                .product(name: "ProtoCodable", package: "xtool-core"),
-                .product(name: "Superutils", package: "xtool-core"),
-                .product(name: "Crypto", package: "swift-crypto"),
-                .product(name: "_CryptoExtras", package: "swift-crypto"),
-                .product(name: "X509", package: "swift-certificates"),
-                .product(name: "BigInt", package: "BigInt"),
-                .product(name: "HTTPTypes", package: "swift-http-types"),
-                .product(name: "HTTPTypesFoundation", package: "swift-http-types"),
-                .product(name: "OpenAPIURLSession", package: "swift-openapi-urlsession"),
-                .product(
-                    name: "OpenAPIAsyncHTTPClient",
-                    package: "swift-openapi-async-http-client",
-                    condition: .when(platforms: [.linux])
-                ),
-                .product(
-                    name: "AsyncHTTPClient",
-                    package: "async-http-client",
-                    condition: .when(platforms: [.linux])
-                ),
-                .product(
-                    name: "WebSocketKit",
-                    package: "websocket-kit",
-                    condition: .when(platforms: [.linux])
-                ),
-            ],
-            cSettings: cSettings
+            dependencies: xKitDependencies,
+            cSettings: cSettings,
+            swiftSettings: disableXADI ? [.define("XTOOL_DISABLE_XADI", .when(platforms: [.linux]))] : []
         ),
         .testTarget(
             name: "XToolTests",
@@ -154,16 +176,7 @@ let package = Package(
         ),
         .target(
             name: "XToolSupport",
-            dependencies: [
-                "SwiftyMobileDevice",
-                "XKit",
-                "PackLib",
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "SystemPackage", package: "swift-system"),
-                .product(name: "NIOPosix", package: "swift-nio"),
-                .product(name: "Version", package: "Version"),
-                .product(name: "libunxip", package: "unxip"),
-            ],
+            dependencies: xToolSupportDependencies,
             cSettings: cSettings
         ),
         .target(

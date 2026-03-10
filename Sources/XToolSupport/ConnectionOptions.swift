@@ -11,15 +11,26 @@ struct ConnectionOptions: ParsableArguments {
     @Flag var search: ClientDevice.SearchMode = .all
 
     func client() async throws -> ClientDevice {
-        try await base.client(searchMode: search)
+        #if os(macOS)
+        let networkViaUSBLockdown = false
+        #else
+        let networkViaUSBLockdown = search != .usb
+        #endif
+        return try await base.client(searchMode: search, networkViaUSBLockdown: networkViaUSBLockdown)
     }
 }
 
 extension ConnectionOptions.WithoutSearchMode {
-    func client(searchMode search: ClientDevice.SearchMode) async throws -> ClientDevice {
+    func client(
+        searchMode search: ClientDevice.SearchMode,
+        networkViaUSBLockdown: Bool
+    ) async throws -> ClientDevice {
         print("Waiting for device to be connected...")
 
-        let stream = try await ClientDevice.search(mode: search)
+        let stream = try await ClientDevice.search(
+            mode: search,
+            networkViaUSBLockdown: networkViaUSBLockdown
+        )
         for await devices in stream {
             guard !devices.isEmpty else { continue }
             if let udid {

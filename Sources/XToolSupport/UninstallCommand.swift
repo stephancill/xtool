@@ -17,7 +17,10 @@ struct UninstallCommand: AsyncParsableCommand {
 
     func run() async throws {
         let client = try await connectionOptions.client()
-        let installProxy = try InstallationProxyClient(device: client.device, label: "xtool-inst")
+        guard let device = client.device else {
+            throw Console.Error("This uninstall path requires a libimobiledevice device handle for the selected transport")
+        }
+        let installProxy = try InstallationProxyClient(device: device, label: "xtool-inst")
         do {
             try await installProxy.uninstall(
                 bundleID: bundleID,
