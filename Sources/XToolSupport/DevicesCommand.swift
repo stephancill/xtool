@@ -15,7 +15,6 @@ struct DevicesCommand: AsyncParsableCommand {
     )
 
     @Flag(help: "Which devices to search for") var search: ClientDevice.SearchMode = .all
-    @Flag(help: "Print raw backend discovery details") var rawDebug = false
     @Flag(
         inversion: .prefixedNo,
         help: "If no devices are found at first, wait until at least one is connected."
@@ -27,14 +26,6 @@ struct DevicesCommand: AsyncParsableCommand {
         #else
         let networkViaUSBLockdown = search != .usb
         #endif
-
-        if rawDebug {
-            print(ClientDevice.rawDiscoveryDebug(
-                mode: search,
-                networkViaUSBLockdown: networkViaUSBLockdown
-            ))
-            return
-        }
 
         var shouldPrint = true
         var foundDevices: [ClientDevice] = []

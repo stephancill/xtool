@@ -342,6 +342,46 @@ struct DevRunCommand: AsyncParsableCommand {
                 && !line.hasPrefix("Launched application with ")
                 && !line.hasPrefix("Waiting for the application to terminate")
         }
+
+        static func looksLikeUserPrint(
+            _ line: String,
+            sender: Sender?,
+            observedPID: Int?
+        ) -> Bool {
+            guard let sender else { return false }
+            if let observedPID, sender.pid != observedPID {
+                return false
+            }
+
+            let hasTimestampPrefix = line.range(of: #"^\d{4}-\d{2}-\d{2}\s"#, options: .regularExpression) != nil
+            if !hasTimestampPrefix {
+                return true
+            }
+
+            return !line.contains("] [")
+        }
+
+        static func isLikelyFrameworkNoise(_ line: String) -> Bool {
+            let markers = [
+                "[connection]",
+                "[SceneExtension]",
+                "[Application]",
+                "[BackgroundTask]",
+                "[InterfaceStyle]",
+                "[EventDeferring]",
+                "[KeyWindow]",
+                "[Scenes]",
+                "[AX",
+                "[EventDelivery]",
+                "[monitor]",
+                "[activity]",
+                "[biome-",
+                "[UIScreen]",
+                "[Common]",
+                "[XPCErrors]",
+            ]
+            return markers.contains { line.contains($0) }
+        }
     }
 
     private struct ConsoleOutputPolicy {
@@ -354,7 +394,7 @@ struct DevRunCommand: AsyncParsableCommand {
         init(expectedNames: Set<String>, bundleID: String, verbosity: Int) {
             self.expectedNames = expectedNames
             self.bundleID = bundleID
-            self.level = max(0, min(verbosity, 3))
+            self.level = max(1, min(verbosity, 3))
         }
 
         func parseSender(from line: String) -> Sender? {
@@ -374,10 +414,16 @@ struct DevRunCommand: AsyncParsableCommand {
             let isTouchEventNoise = LogLineRules.isTouchEventNoise(line)
             let timestampedPlainMessage = LogLineRules.isTimestampedPlainMessage(line)
             let isLikelyDeveloperPrint = LogLineRules.isLikelyDeveloperPrint(line)
+            let looksLikeUserPrint = LogLineRules.looksLikeUserPrint(line, sender: sender, observedPID: observedPID)
+            let isLikelyFrameworkNoise = LogLineRules.isLikelyFrameworkNoise(line)
 
             switch level {
             case 0:
-                return isLikelyDeveloperPrint || timestampedPlainMessage || ((matchesProcess && matchesPID) && looksLikeCrashSignal)
+                return isLikelyDeveloperPrint
+                    || timestampedPlainMessage
+                    || ((matchesProcess && matchesPID) && looksLikeCrashSignal)
+                    || ((matchesProcess && matchesPID) && looksLikeUserPrint && !isTouchEventNoise)
+                    || ((matchesProcess && matchesPID) && !isTouchEventNoise && !isLikelyFrameworkNoise)
             case 1:
                 return isLikelyDeveloperPrint || timestampedPlainMessage || (((matchesProcess && matchesPID) || mentionsTarget) && !isTouchEventNoise)
             case 2:
@@ -793,11 +839,13 @@ struct DevRunCommand: AsyncParsableCommand {
         verbosity: Int,
         timeoutSeconds: Int
     ) async throws -> (LaunchResult, ConsoleLaunchSession) {
+        let envJSON = "{\"OS_ACTIVITY_DT_MODE\":\"1\",\"NSUnbufferedIO\":\"YES\",\"CFLOG_FORCE_STDERR\":\"YES\",\"IDEPreferLogStreaming\":\"YES\"}"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         process.arguments = [
             "devicectl", "device", "process", "launch",
             "--device", client.udid,
+            "--environment-variables", envJSON,
             "--console",
             bundleID,
         ]
@@ -1489,7 +1537,7 @@ struct DevRunCommand: AsyncParsableCommand {
                     try await launchDirect(bundleID: bundleID, on: client)
                 }
                 #endif
-            } else if logs && !lldbLaunch && !attach {
+            } else if logs && !lldbLaunch {
                 let launched = try await withTimeout(seconds: launchTimeout, operationName: "Launch") {
                     try await launchWithConsole(
                         bundleID: bundleID,
@@ -1519,7 +1567,7 @@ struct DevRunCommand: AsyncParsableCommand {
                 print("Launched \(launchResult.executable.lastPathComponent)")
             }
 
-            if shouldStreamLogs && consoleSession == nil && !attach {
+            if shouldStreamLogs && consoleSession == nil {
                 logTask = Task {
                     do {
                         try await streamLogs(
@@ -1619,7 +1667,7 @@ struct DevRunCommand: AsyncParsableCommand {
                 }
             }
 
-            if logTask != nil || debuggerTask != nil {
+            if logTask != nil || debuggerTask != nil || consoleSession != nil {
                 print("Session active (logs/debugger attached). Press Ctrl+C to stop.")
                 while true {
                     try await Task.sleep(nanoseconds: 1_000_000_000)

@@ -1,5 +1,5 @@
 {
-  "originHash" : "ef71273788d36e8d57ce23c44d91b1fdc128d44b1b59edc1004fd1cb24c4852c",
+  "originHash" : "69c214fc9602c78b504bcc5b2b3b72995f5a381c29ba7cd5ed1b4b62d695667d",
   "pins" : [
     {
       "identity" : "aexml",
@@ -377,15 +377,6 @@
       "state" : {
         "revision" : "280d0dc8153469944491aee2f19af29e9c7a77f0",
         "version" : "1.5.0"
-      }
-    },
-    {
-      "identity" : "unxip",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/saagarjha/unxip",
-      "state" : {
-        "revision" : "03c32d6b4e7d8a9fb58747e5f8b83397da8bf5ba",
-        "version" : "3.2.0"
       }
     },
     {

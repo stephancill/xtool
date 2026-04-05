@@ -19,9 +19,6 @@ let cSettings: [CSetting] = [
     .define("_GNU_SOURCE", .when(platforms: [.linux])),
 ]
 
-let disableUnxip = Context.environment["XTOOL_DISABLE_UNXIP"] == "1"
-let disableXADI = Context.environment["XTOOL_DISABLE_XADI"] == "1"
-
 let packageDependencies: [Package.Dependency] = [
     .package(url: "https://github.com/xtool-org/xtool-core", .upToNextMinor(from: "1.4.0")),
     .package(url: "https://github.com/xtool-org/SwiftyMobileDevice", .upToNextMinor(from: "1.5.0")),
@@ -52,9 +49,7 @@ let packageDependencies: [Package.Dependency] = [
 
     // TODO: just depend on tuist/XcodeProj instead
     .package(url: "https://github.com/yonaskolb/XcodeGen", from: "2.43.0"),
-] + (disableUnxip ? [] : [
-    .package(url: "https://github.com/saagarjha/unxip", from: "3.2.0"),
-])
+]
 
 let xToolSupportDependencies: [Target.Dependency] = [
     "SwiftyMobileDevice",
@@ -64,9 +59,7 @@ let xToolSupportDependencies: [Target.Dependency] = [
     .product(name: "SystemPackage", package: "swift-system"),
     .product(name: "NIOPosix", package: "swift-nio"),
     .product(name: "Version", package: "Version"),
-] + (disableUnxip ? [] : [
-    .product(name: "libunxip", package: "unxip"),
-])
+]
 
 let xKitDependencies: [Target.Dependency] = [
     "DeveloperAPI",
@@ -101,9 +94,9 @@ let xKitDependencies: [Target.Dependency] = [
         package: "websocket-kit",
         condition: .when(platforms: [.linux])
     ),
-] + (disableXADI ? [] : [
+] + [
     .byName(name: "XADI", condition: .when(platforms: [.linux])),
-])
+]
 
 let package = Package(
     name: "xtool",
@@ -151,8 +144,7 @@ let package = Package(
         .target(
             name: "XKit",
             dependencies: xKitDependencies,
-            cSettings: cSettings,
-            swiftSettings: disableXADI ? [.define("XTOOL_DISABLE_XADI", .when(platforms: [.linux]))] : []
+            cSettings: cSettings
         ),
         .testTarget(
             name: "XToolTests",

@@ -12,12 +12,6 @@ public enum PyMobileDevice3NetworkBridge {
         if let rsd = ProcessInfo.processInfo.environment["XTOOL_PYMD3_RSD"], !rsd.isEmpty {
             args.append(contentsOf: ["--rsd", rsd])
         }
-        if let tcpHost = ProcessInfo.processInfo.environment["XTOOL_PYMD3_TCP_HOST"], !tcpHost.isEmpty {
-            args.append(contentsOf: ["--tcp-host", tcpHost])
-        }
-        if let pairRecord = ProcessInfo.processInfo.environment["XTOOL_PYMD3_PAIR_RECORD"], !pairRecord.isEmpty {
-            args.append(contentsOf: ["--pair-record", pairRecord])
-        }
         if let timeout, timeout > 0 {
             args.append(contentsOf: ["--timeout", String(Int(timeout))])
         }
@@ -47,9 +41,6 @@ public enum PyMobileDevice3NetworkBridge {
         let scriptURL = try writeRunnerScript()
         defer { try? FileManager.default.removeItem(at: scriptURL) }
 
-        let pythonOverride = ProcessInfo.processInfo.environment["XTOOL_PYMD3_PYTHON"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
         let envPath: String
         if FileManager.default.isExecutableFile(atPath: "/data/data/com.termux/files/usr/bin/env") {
             envPath = "/data/data/com.termux/files/usr/bin/env"
@@ -58,44 +49,13 @@ public enum PyMobileDevice3NetworkBridge {
         }
 
         let process = Process()
-        let suCandidates = ["/product/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su"]
-        let suPath = suCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-        let shouldUseSu = suPath != nil && ProcessInfo.processInfo.environment["XTOOL_PYMD3_USE_SU"] == "1"
-
-        if shouldUseSu {
-            let prefix = "/data/data/com.termux/files/usr"
-            let home = "/data/data/com.termux/files/home"
-            let path = "\(home)/bin:\(prefix)/bin:/system/bin:/system/xbin"
-            let pyPath = "\(home)/.local/lib/python3.12/site-packages"
-            let pythonExecutable: String
-            if let pythonOverride, !pythonOverride.isEmpty {
-                pythonExecutable = pythonOverride
-            } else if FileManager.default.isExecutableFile(atPath: "\(prefix)/bin/python3") {
-                pythonExecutable = "\(prefix)/bin/python3"
-            } else {
-                pythonExecutable = "python3"
-            }
-
-            let command = ([
-                "export PREFIX=\(shellQuote(prefix))",
-                "HOME=\(shellQuote(home))",
-                "TMPDIR=\(shellQuote("\(prefix)/tmp"))",
-                "PATH=\(shellQuote(path))",
-                "PYTHONPATH=\(shellQuote(pyPath));",
-                shellQuote(pythonExecutable),
-                shellQuote(scriptURL.path)
-            ] + args.map(shellQuote)).joined(separator: " ")
-
-            process.executableURL = URL(fileURLWithPath: suPath!)
-            process.arguments = ["-c", command]
-        } else {
-            process.executableURL = URL(fileURLWithPath: envPath)
-            if let pythonOverride, !pythonOverride.isEmpty {
-                process.arguments = [pythonOverride, scriptURL.path] + args
-            } else {
-                process.arguments = ["python3", scriptURL.path] + args
-            }
-        }
+        process.executableURL = URL(fileURLWithPath: envPath)
+        #if os(macOS)
+        process.arguments = ["python3", scriptURL.path] + args
+        #else
+        let timeoutSeconds = max(30, bridgeTimeout(from: args) + 5)
+        process.arguments = ["timeout", String(timeoutSeconds), "python3", scriptURL.path] + args
+        #endif
 
         let outputPipe = Pipe()
         process.standardOutput = outputPipe
@@ -120,8 +80,13 @@ public enum PyMobileDevice3NetworkBridge {
         return output
     }
 
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    private static func bridgeTimeout(from args: [String]) -> Int {
+        guard let timeoutIndex = args.firstIndex(of: "--timeout"),
+              args.indices.contains(args.index(after: timeoutIndex)),
+              let timeout = Int(args[args.index(after: timeoutIndex)]) else {
+            return 180
+        }
+        return timeout
     }
 
     private static func writeRunnerScript() throws -> URL {
@@ -132,9 +97,9 @@ import ipaddress
 import json
 import os
 import subprocess
-import sys
+from contextlib import suppress
 
-from pymobiledevice3.lockdown import create_using_tcp, create_using_usbmux
+from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.bonjour import browse_service
 from pymobiledevice3.remote.core_device.app_service import AppServiceService
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
@@ -149,7 +114,6 @@ from pymobiledevice3.remote.tunnel_service import (
     start_tunnel,
 )
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
-import plistlib
 
 
 def _json_default(obj):
@@ -163,8 +127,6 @@ async def main() -> int:
     parser.add_argument("--mode", choices=["install", "launch"], required=True)
     parser.add_argument("--udid", required=True)
     parser.add_argument("--rsd")
-    parser.add_argument("--tcp-host")
-    parser.add_argument("--pair-record")
     parser.add_argument("--app")
     parser.add_argument("--bundle-id")
     parser.add_argument("--arg", action="append", default=[])
@@ -396,22 +358,21 @@ async def main() -> int:
         if args.mode == "install":
             if not args.app:
                 raise RuntimeError("--app is required for install mode")
-            if args.tcp_host and args.pair_record:
-                with open(args.pair_record, "rb") as f:
-                    pair_record = plistlib.load(f)
-                lockdown = await create_using_tcp(
-                    args.tcp_host,
-                    identifier=args.udid,
-                    port=62078,
-                    autopair=False,
-                    pair_record=pair_record,
-                )
-            else:
-                lockdown = rsd
+            lockdown = rsd
 
-            await InstallationProxyService(lockdown=lockdown).install_from_local(args.app)
-            if args.tcp_host and args.pair_record:
-                await lockdown.close()
+            install_timeout = max(30, args.timeout)
+            install_task = asyncio.create_task(InstallationProxyService(lockdown=lockdown).install_from_local(args.app))
+            try:
+                await asyncio.wait_for(install_task, timeout=install_timeout)
+            except asyncio.TimeoutError as exc:
+                install_task.cancel()
+                with suppress(Exception):
+                    await install_task
+                raise RuntimeError(f"Install timed out after {install_timeout}s") from exc
+            finally:
+                with suppress(Exception):
+                    await lockdown.close()
+
             print(json.dumps({"status": "ok", "mode": "install"}))
             return 0
 
@@ -509,12 +470,7 @@ async def main() -> int:
                     continue
                 return await run_with_connected_rsd(rsd)
         except Exception as exc:
-            if isinstance(exc, TypeError) and "NoneType" in str(exc) and sys.version_info < (3, 13):
-                errors.append(
-                    f"remote_id={service.remote_identifier}: TCP tunnel support on modern iOS requires python>=3.13 in pymobiledevice3 (current={sys.version.split()[0]}): {type(exc).__name__}: {exc}"
-                )
-            else:
-                errors.append(f"remote_id={service.remote_identifier}: {type(exc).__name__}: {exc}")
+            errors.append(f"remote_id={service.remote_identifier}: {type(exc).__name__}: {exc}")
 
     if discovery_errors:
         errors.extend(discovery_errors)

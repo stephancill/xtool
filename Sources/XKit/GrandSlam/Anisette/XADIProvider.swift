@@ -1,4 +1,4 @@
-#if os(Linux) && canImport(XADI) && !XTOOL_DISABLE_XADI
+#if os(Linux) && canImport(XADI)
 
 import Foundation
 import XADI

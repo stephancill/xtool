@@ -1,7 +1,7 @@
 import Foundation
 import Dependencies
 import SystemPackage
-#if canImport(libunxip)
+#if XTOOL_HAS_UNXIP
 import libunxip
 #endif
 import XKit // HTTPClient, stdoutSafe
@@ -38,7 +38,7 @@ struct SDKBuilder {
                     """)
                 }
             } else {
-#if canImport(libunxip)
+#if XTOOL_HAS_UNXIP
                 self = .xip(path)
                 let handle = try FileHandle(forReadingFrom: url)
                 defer { try? handle.close() }
@@ -367,7 +367,7 @@ struct SDKBuilder {
 
     // returns the number of files we actually want to keep,
     // useful for computing progress % during fs traversal
-#if canImport(libunxip)
+#if XTOOL_HAS_UNXIP
     private func extractXIP(inputPath: String, outDir: String) async throws -> Int {
         let fd = try FileDescriptor.open(inputPath, .readOnly)
         defer { try? fd.close() }

@@ -43,191 +43,30 @@ public struct ClientDevice: Sendable {
         ).clients
     }
 
-    public static func rawDiscoveryDebug(
-        mode: SearchMode = .all,
-        networkViaUSBLockdown: Bool = false
-    ) -> String {
-        var lines: [String] = []
-        var sawNetworkEntry = false
-
-        lines.append("Search mode: \(mode)")
-
-        do {
-            let usbmuxDevices = try USBMux.allDevices()
-            lines.append("USBMux.allDevices: \(usbmuxDevices.count)")
-            for dev in usbmuxDevices where mode.allows(dev.connectionType) {
-                if dev.connectionType == .network {
-                    sawNetworkEntry = true
-                }
-                lines.append("  - udid=\(dev.udid) type=\(dev.connectionType) source=usbmux")
-            }
-        } catch {
-            lines.append("USBMux.allDevices error: \(error)")
-        }
-
-        do {
-            let ideviceDevices = try Device.devices()
-            lines.append("Device.devices: \(ideviceDevices.count)")
-            for dev in ideviceDevices where mode.allows(dev.connectionType) {
-                if dev.connectionType == .network {
-                    sawNetworkEntry = true
-                }
-                lines.append("  - udid=\(dev.udid) type=\(dev.connectionType) source=idevice")
-            }
-        } catch {
-            lines.append("Device.devices error: \(error)")
-        }
-
-        #if os(macOS)
-        let coreDeviceDevices = ConnectionManager.coreDeviceNetworkDevices()
-        lines.append("CoreDevice localNetwork devices: \(coreDeviceDevices.count)")
-        for dev in coreDeviceDevices where mode.allows(dev.key.connectionType) {
-            sawNetworkEntry = true
-            lines.append("  - udid=\(dev.key.udid) type=\(dev.key.connectionType) source=coredevice name=\(dev.value.deviceName)")
-        }
-        #endif
-
-        if mode != .usb {
-            let snapshots = ConnectionManager.wirelessLockdownSnapshots()
-            lines.append("Wireless lockdown snapshots over USB: \(snapshots.count)")
-            for snapshot in snapshots {
-                lines.append("  - udid=\(snapshot.udid) wifi=\(snapshot.wifiStatus) service=\(snapshot.serviceSummary)")
-                if let hostHint = snapshot.bonjourHostHint {
-                    lines.append("    bonjourHostHint=\(hostHint)")
-                }
-                if let networkAddress = snapshot.networkAddress {
-                    lines.append("    address=\(networkAddress)")
-                }
-                if let model = snapshot.model {
-                    lines.append("    model=\(model)")
-                }
-                if let error = snapshot.error {
-                    lines.append("    error=\(error)")
-                }
-            }
-
-            if !sawNetworkEntry && snapshots.contains(where: { $0.payload?.supportsWifi == true || $0.payload?.enableWifiConnections == true }) {
-                lines.append("Hint: wireless_lockdown reports Wi-Fi capability, but no network devices were surfaced by usbmuxd/libimobiledevice.")
-            }
-
-            let mdnsSnapshots = ConnectionManager.mdnsSnapshots()
-            lines.append("mDNS service snapshots: \(mdnsSnapshots.count)")
-            for snapshot in mdnsSnapshots {
-                lines.append("  - service=\(snapshot.serviceType) line=\(snapshot.line)")
-            }
-            if mdnsSnapshots.isEmpty {
-                lines.append("Hint: mDNS browse did not return _apple-mobdev2/_remotepairing entries in this runtime context.")
-            }
-
-            if networkViaUSBLockdown {
-                let hints = ConnectionManager.wirelessLockdownHintsByUDID(includeLive: true)
-                lines.append("wireless-lockdown cache candidates: \(hints.count)")
-                for hint in hints.values.sorted(by: { $0.udid < $1.udid }) where hint.supportsWirelessConnection {
-                    sawNetworkEntry = true
-                    let model = hint.model ?? "unknown"
-                    lines.append("  - udid=\(hint.udid) type=network source=wireless-lockdown-cache model=\(model)")
-                }
-            }
-        }
-
-        return lines.joined(separator: "\n")
-    }
 }
 
 private actor ConnectionManager {
     fileprivate struct WirelessLockdownHint: Codable, Sendable {
-        let udid: String
         let supportsWirelessConnection: Bool
-        let model: String?
-        let serviceSummary: String?
-        let bonjourHostHint: String?
-        let capturedAt: Date
     }
 
     fileprivate struct WirelessLockdownPayload: Decodable, Sendable {
         let enableWifiConnections: Bool?
         let supportsWifi: Bool?
-        let bonjourFullServiceName: String?
-        let escapedFullServiceName: String?
-        let wirelessBuddyID: String?
-        let wifiAddress: String?
-        let macAddress: String?
-        let model: String?
 
         enum CodingKeys: String, CodingKey {
             case enableWifiConnections = "EnableWifiConnections"
             case supportsWifi = "SupportsWifi"
-            case bonjourFullServiceName = "BonjourFullServiceName"
-            case escapedFullServiceName = "EscapedFullServiceName"
-            case wirelessBuddyID = "WirelessBuddyID"
-            case wifiAddress = "WiFiAddress"
-            case macAddress = "MACAddress"
-            case model = "Model"
         }
     }
 
     fileprivate struct WirelessLockdownSnapshot: Sendable {
         let udid: String
         let payload: WirelessLockdownPayload?
-        let error: String?
 
         var supportsWirelessConnection: Bool {
             payload?.supportsWifi == true || payload?.enableWifiConnections == true
         }
-
-        var wifiStatus: String {
-            guard let payload else { return "unknown" }
-
-            switch (payload.supportsWifi, payload.enableWifiConnections) {
-            case (true?, true?):
-                return "supported+enabled"
-            case (true?, false?):
-                return "supported+disabled"
-            case (false?, _):
-                return "unsupported"
-            case (_, true?):
-                return "enabled"
-            case (_, false?):
-                return "disabled"
-            default:
-                return "unknown"
-            }
-        }
-
-        var serviceSummary: String {
-            payload?.bonjourFullServiceName ?? payload?.escapedFullServiceName ?? payload?.wirelessBuddyID ?? "unavailable"
-        }
-
-        var networkAddress: String? {
-            payload?.wifiAddress ?? payload?.macAddress
-        }
-
-        var model: String? {
-            payload?.model
-        }
-
-        var bonjourHostHint: String? {
-            guard let service = payload?.bonjourFullServiceName ?? payload?.escapedFullServiceName else {
-                return nil
-            }
-
-            guard let atIndex = service.firstIndex(of: "@") else {
-                return nil
-            }
-
-            let tail = service[service.index(after: atIndex)...]
-            let host = tail.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: true).first
-            guard let host, !host.isEmpty else {
-                return nil
-            }
-
-            return String(host)
-        }
-    }
-
-    fileprivate struct MDNSSnapshot: Sendable {
-        let line: String
-        let serviceType: String
     }
 
     fileprivate static func wirelessLockdownSnapshots() -> [WirelessLockdownSnapshot] {
@@ -252,9 +91,9 @@ private actor ConnectionManager {
                     forDomain: "com.apple.mobile.wireless_lockdown",
                     key: nil
                 )
-                return WirelessLockdownSnapshot(udid: udid, payload: payload, error: nil)
+                return WirelessLockdownSnapshot(udid: udid, payload: payload)
             } catch {
-                return WirelessLockdownSnapshot(udid: udid, payload: nil, error: String(describing: error))
+                return WirelessLockdownSnapshot(udid: udid, payload: nil)
             }
         }
 
@@ -262,25 +101,14 @@ private actor ConnectionManager {
         return snapshots
     }
 
-    fileprivate static func wirelessLockdownSnapshotsByUDID() -> [String: WirelessLockdownSnapshot] {
-        Dictionary(uniqueKeysWithValues: wirelessLockdownSnapshots().map { ($0.udid, $0) })
-    }
-
     fileprivate static func wirelessLockdownHintsByUDID(includeLive: Bool) -> [String: WirelessLockdownHint] {
         var hints = loadWirelessLockdownHints()
         if includeLive {
-            let live = wirelessLockdownSnapshots().map { snapshot in
-                WirelessLockdownHint(
-                    udid: snapshot.udid,
-                    supportsWirelessConnection: snapshot.supportsWirelessConnection,
-                    model: snapshot.model,
-                    serviceSummary: snapshot.serviceSummary,
-                    bonjourHostHint: snapshot.bonjourHostHint,
-                    capturedAt: Date()
+            let snapshots = wirelessLockdownSnapshots()
+            for snapshot in snapshots {
+                hints[snapshot.udid] = WirelessLockdownHint(
+                    supportsWirelessConnection: snapshot.supportsWirelessConnection
                 )
-            }
-            for hint in live {
-                hints[hint.udid] = hint
             }
         }
         return hints
@@ -288,16 +116,9 @@ private actor ConnectionManager {
 
     private static func persistWirelessLockdownHints(from snapshots: [WirelessLockdownSnapshot]) {
         var hints = loadWirelessLockdownHints()
-        let now = Date()
-
         for snapshot in snapshots {
             hints[snapshot.udid] = WirelessLockdownHint(
-                udid: snapshot.udid,
-                supportsWirelessConnection: snapshot.supportsWirelessConnection,
-                model: snapshot.model,
-                serviceSummary: snapshot.serviceSummary,
-                bonjourHostHint: snapshot.bonjourHostHint,
-                capturedAt: now
+                supportsWirelessConnection: snapshot.supportsWirelessConnection
             )
         }
 
@@ -307,9 +128,7 @@ private actor ConnectionManager {
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(hints)
+            let data = try JSONEncoder().encode(hints)
             try data.write(to: url, options: .atomic)
         } catch {
             return
@@ -323,9 +142,7 @@ private actor ConnectionManager {
             return [:]
         }
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([String: WirelessLockdownHint].self, from: data)) ?? [:]
+        return (try? JSONDecoder().decode([String: WirelessLockdownHint].self, from: data)) ?? [:]
     }
 
     private static func wirelessLockdownCacheURL() -> URL? {
@@ -337,84 +154,6 @@ private actor ConnectionManager {
             .appendingPathComponent(".config")
             .appendingPathComponent("xtool")
             .appendingPathComponent("wireless-lockdown-cache.json")
-    }
-
-    fileprivate static func mdnsSnapshots(timeout: TimeInterval = 4) -> [MDNSSnapshot] {
-        guard let mdnsScanPath = executablePath(named: "mdns-scan") else {
-            return []
-        }
-
-        let timeoutSeconds = max(1, Int(timeout.rounded(.up)))
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-lc", "timeout \(timeoutSeconds) \(shellQuote(mdnsScanPath))"]
-
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = outputPipe
-
-        do {
-            try process.run()
-        } catch {
-            return []
-        }
-        process.waitUntilExit()
-
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let text = String(decoding: data, as: UTF8.self)
-        let lines = text
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-
-        var seen = Set<String>()
-        var snapshots: [MDNSSnapshot] = []
-        for line in lines {
-            guard !line.isEmpty,
-                  !line.hasPrefix("Browsing") else {
-                continue
-            }
-
-            let normalized: String
-            if line.hasPrefix("+") {
-                normalized = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
-            } else {
-                normalized = line
-            }
-
-            guard seen.insert(normalized).inserted else { continue }
-
-            if normalized.contains("._apple-mobdev2._tcp.local") {
-                snapshots.append(MDNSSnapshot(line: normalized, serviceType: "_apple-mobdev2._tcp.local"))
-                continue
-            }
-
-            if normalized.contains("._remotepairing._tcp.local") {
-                snapshots.append(MDNSSnapshot(line: normalized, serviceType: "_remotepairing._tcp.local"))
-            }
-        }
-
-        return snapshots.sorted { $0.line < $1.line }
-    }
-
-    private static func executablePath(named name: String) -> String? {
-        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        let searchPaths = path
-            .split(separator: ":")
-            .map(String.init)
-            .filter { !$0.isEmpty }
-
-        for directory in searchPaths {
-            let candidate = URL(fileURLWithPath: directory).appendingPathComponent(name).path
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-
-        return nil
-    }
-
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private static func mergedDeviceInfos(
@@ -442,9 +181,7 @@ private actor ConnectionManager {
             for (udid, hint) in hints {
                 guard hint.supportsWirelessConnection else { continue }
                 let networkKey = ConnectionKey(udid: udid, connectionType: .network)
-                if !keys.contains(networkKey) {
-                    keys.insert(networkKey)
-                }
+                keys.insert(networkKey)
             }
         }
         #endif
@@ -520,9 +257,8 @@ private actor ConnectionManager {
             if key.connectionType == .network,
                let hint = ConnectionManager.wirelessLockdownHintsByUDID(includeLive: false)[key.udid],
                hint.supportsWirelessConnection {
-                let fallbackName = hint.model ?? key.udid
                 self.device = nil
-                self.deviceName = fallbackName
+                self.deviceName = key.udid
                 self.lookupMode = .only(.network)
                 return
             }
