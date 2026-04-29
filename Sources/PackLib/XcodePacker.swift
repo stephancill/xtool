@@ -44,7 +44,9 @@ public struct XcodePacker {
             let families = (plist.removeValue(forKey: "UIDeviceFamily") as? [Int]) ?? [1, 2]
             plist["CFBundleExecutable"] = product.targetName
             plist["CFBundleName"] = product.targetName
-            plist["CFBundleDisplayName"] = product.product
+            if plist["CFBundleDisplayName"] == nil {
+                plist["CFBundleDisplayName"] = product.product
+            }
 
             let encodedPlist = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try infoPath.write(encodedPlist)
@@ -72,18 +74,26 @@ public struct XcodePacker {
             } else {
                 []
             }
+            var allSources: [TargetSource] = [
+                TargetSource(
+                    path: try emptyFile.relativePath(from: projectDir).string,
+                    buildPhase: .sources
+                ),
+            ]
+
+            for resource in product.resources {
+                guard case .root(let path) = resource else { continue }
+                let resourceRelativeToProject = fromProjectToRoot.string + "/" + path
+                allSources.append(TargetSource(path: resourceRelativeToProject, buildPhase: .resources))
+            }
+
             return Target(
                 name: product.targetName,
                 type: product.type == .application ? .application : .appExtension,
                 platform: .iOS,
                 deploymentTarget: deploymentTarget,
                 settings: Settings(buildSettings: buildSettings),
-                sources: [
-                    TargetSource(
-                        path: try emptyFile.relativePath(from: projectDir).string,
-                        buildPhase: .sources
-                    ),
-                ],
+                sources: allSources,
                 dependencies: [
                     Dependency(
                         type: .package(products: [product.product]),

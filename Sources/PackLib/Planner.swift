@@ -98,7 +98,7 @@ public struct Planner: Sendable {
                             type: .appExtension,
                             plist: ext.infoPath,
                             idSpecifier: ext.bundleID.flatMap(PackSchema.IDSpecifier.bundleID) ?? .orgID(app.bundleID),
-                            iconPath: nil,
+                            iconPath: nil as String?,
                             rootResources: ext.resources,
                             entitlementsPath: ext.entitlementsPath
                         )

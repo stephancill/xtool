@@ -67,6 +67,10 @@ struct PackOperation {
         }
         #endif
 
+        #if os(macOS)
+        _ = try await XcodePacker(plan: plan).createProject()
+        #endif
+
         let packer = Packer(
             buildSettings: buildSettings,
             plan: plan

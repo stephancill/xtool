@@ -13,7 +13,14 @@ public struct Packer: Sendable {
     private func build() async throws {
         let xtoolDir = URL(fileURLWithPath: "xtool")
         let packageDir = xtoolDir.appendingPathComponent(".xtool-tmp")
-        try? FileManager.default.removeItem(at: packageDir)
+        // Only remove files Packer creates; preserve XcodePacker-generated files
+        if FileManager.default.fileExists(atPath: packageDir.path) {
+            for item in (try? FileManager.default.contentsOfDirectory(atPath: packageDir.path)) ?? [] {
+                if item == "Package.swift" || item == "Sources" {
+                    try? FileManager.default.removeItem(at: packageDir.appendingPathComponent(item))
+                }
+            }
+        }
         try FileManager.default.createDirectory(at: packageDir, withIntermediateDirectories: true)
 
         let packageSwift = packageDir.appendingPathComponent("Package.swift")
