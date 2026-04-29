@@ -55,6 +55,9 @@ public struct XcodePacker {
                 "PRODUCT_BUNDLE_IDENTIFIER": product.bundleID,
                 "TARGETED_DEVICE_FAMILY": families.map { "\($0)" }.joined(separator: ","),
             ]
+            if let teamID = product.teamID {
+                buildSettings["DEVELOPMENT_TEAM"] = teamID
+            }
 
             if product.type == .appExtension {
                 buildSettings["APPLICATION_EXTENSION_API_ONLY"] = true

@@ -82,6 +82,7 @@ public struct Planner: Sendable {
             type: .application,
             plist: schema.infoPath,
             idSpecifier: schema.idSpecifier,
+            teamID: schema.teamID,
             iconPath: schema.iconPath,
             rootResources: schema.resources,
             entitlementsPath: schema.entitlementsPath
@@ -98,6 +99,7 @@ public struct Planner: Sendable {
                             type: .appExtension,
                             plist: ext.infoPath,
                             idSpecifier: ext.bundleID.flatMap(PackSchema.IDSpecifier.bundleID) ?? .orgID(app.bundleID),
+                            teamID: schema.teamID,
                             iconPath: nil as String?,
                             rootResources: ext.resources,
                             entitlementsPath: ext.entitlementsPath
@@ -120,6 +122,7 @@ public struct Planner: Sendable {
         type: Plan.ProductType,
         plist: String?,
         idSpecifier: PackSchema.IDSpecifier,
+        teamID: String?,
         iconPath: String?,
         rootResources: [String]?,
         entitlementsPath: String?
@@ -209,7 +212,8 @@ public struct Planner: Sendable {
             infoPlist: infoPlist,
             resources: resources,
             iconPath: iconPath,
-            entitlementsPath: entitlementsPath
+            entitlementsPath: entitlementsPath,
+            teamID: teamID
         )
     }
 
@@ -313,6 +317,7 @@ public struct Plan: Sendable {
         public var resources: [Resource]
         public var iconPath: String?
         public var entitlementsPath: String?
+        public var teamID: String?
 
         public var targetName: String {
             "\(self.product)-\(self.type.targetSuffix)"

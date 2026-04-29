@@ -17,6 +17,7 @@ public struct PackSchemaBase: Codable, Sendable {
     public var infoPath: String?
     public var entitlementsPath: String?
 
+    public var teamID: String?
     public var displayName: String?
     public var deviceFamily: [Int]?
     public var iconPath: String?
