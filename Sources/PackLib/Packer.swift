@@ -13,6 +13,8 @@ public struct Packer: Sendable {
     private func build() async throws {
         let xtoolDir = URL(fileURLWithPath: "xtool")
         let packageDir = xtoolDir.appendingPathComponent(".xtool-tmp")
+        let sdkVersion = try await activeSDKVersion()
+        let platformVersionName = buildSettings.triple.contains("simulator") ? "ios-simulator" : "ios"
         // Only remove files Packer creates; preserve XcodePacker-generated files
         if FileManager.default.fileExists(atPath: packageDir.path) {
             for item in (try? FileManager.default.contentsOfDirectory(atPath: packageDir.path)) ?? [] {
@@ -24,6 +26,22 @@ public struct Packer: Sendable {
         try FileManager.default.createDirectory(at: packageDir, withIntermediateDirectories: true)
 
         let packageSwift = packageDir.appendingPathComponent("Package.swift")
+        let targetDeclarations = plan.allProducts.map {
+            """
+            .executableTarget(
+                name: "\($0.targetName)",
+                dependencies: [
+                    .product(name: "\($0.product)", package: "RootPackage"),
+                ],
+                linkerSettings: \($0.linkerSettings(
+                    deploymentTarget: plan.app.deploymentTarget,
+                    sdkVersion: sdkVersion,
+                    platformVersionName: platformVersionName
+                ))
+            )
+            """
+        }
+        .joined(separator: ",\n")
         let contents = """
         // swift-tools-version: 6.0
         import PackageDescription
@@ -36,22 +54,10 @@ public struct Packer: Sendable {
                 .package(name: "RootPackage", path: "../.."),
             ],
             targets: [
-                \(
-                    plan.allProducts.map {
-                        """
-                        .executableTarget(
-                            name: "\($0.targetName)",
-                            dependencies: [
-                                .product(name: "\($0.product)", package: "RootPackage"),
-                            ],
-                            linkerSettings: \($0.linkerSettings)
-                        )
-                        """
-                    }
-                    .joined(separator: ",\n")
-                )
+        \(targetDeclarations)
             ]
-        )\n
+        )
+
         """
         try Data(contents.utf8).write(to: packageSwift)
 
@@ -119,6 +125,22 @@ public struct Packer: Sendable {
         return dest
     }
 
+    private func activeSDKVersion() async throws -> String {
+        #if os(macOS)
+            let sdkName = buildSettings.triple.contains("simulator") ? "iphonesimulator" : "iphoneos"
+            let process = Process()
+            let pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            process.arguments = ["--sdk", sdkName, "--show-sdk-version"]
+            process.standardOutput = pipe
+            try await process.runUntilExit()
+            return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        #else
+            return plan.app.deploymentTarget
+        #endif
+    }
+
     @Sendable private func pack(
         product: Plan.Product,
         binDir: URL,
@@ -133,7 +155,7 @@ public struct Packer: Sendable {
             try Task.checkCancellation()
         }
 
-        @Sendable func packFile(srcName: String, dstName: String? = nil, sign: Bool = false) async throws {
+        @Sendable func packFile(srcName: String, dstName: String? = nil, sign _: Bool = false) async throws {
             let srcURL = URL(fileURLWithPath: srcName, relativeTo: binDir)
             let dstURL = URL(fileURLWithPath: dstName ?? srcURL.lastPathComponent, relativeTo: outputURL)
             try? FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -148,9 +170,9 @@ public struct Packer: Sendable {
         for command in product.resources {
             group.addTask {
                 switch command {
-                case .bundle(let package, let target):
+                case let .bundle(package, target):
                     try await packFile(srcName: "\(package)_\(target).bundle")
-                case .binaryTarget(let name):
+                case let .binaryTarget(name):
                     let src = URL(fileURLWithPath: "\(name).framework/\(name)", relativeTo: binDir)
                     let magic = Data("!<arch>\n".utf8)
                     let thinMagic = Data("!<thin>\n".utf8)
@@ -162,12 +184,12 @@ public struct Packer: Sendable {
                     // if the magic matches one of these it's a static archive; don't embed it.
                     // https://github.com/apple/llvm-project/blob/e716ff14c46490d2da6b240806c04e2beef01f40/llvm/include/llvm/Object/Archive.h#L33
                     // swiftlint:disable:previous line_length
-                    if bytes != magic && bytes != thinMagic {
+                    if bytes != magic, bytes != thinMagic {
                         try await packFile(srcName: "\(name).framework", dstName: "Frameworks/\(name).framework", sign: true)
                     }
-                case .library(let name):
+                case let .library(name):
                     try await packFile(srcName: "lib\(name).dylib", dstName: "Frameworks/lib\(name).dylib", sign: true)
-                case .root(let source):
+                case let .root(source):
                     try await packFileToRoot(srcName: source)
                 }
             }
@@ -205,30 +227,38 @@ public struct Packer: Sendable {
     }
 }
 
-extension Plan.Product {
-    fileprivate var linkerSettings: String {
-        switch self.type {
+private extension Plan.Product {
+    func linkerSettings(
+        deploymentTarget: String,
+        sdkVersion: String,
+        platformVersionName: String
+    ) -> String {
+        let platformVersionFlags = #""-Xlinker", "-platform_version", "-Xlinker", "\#(platformVersionName)", "-Xlinker", "\#(deploymentTarget)", "-Xlinker", "\#(sdkVersion)""#
+
+        return switch type {
         case .application: """
-        [
-            .unsafeFlags([
-                "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",
-            ]),
-        ]
-        """
+            [
+                .unsafeFlags([
+                    \(platformVersionFlags),
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",
+                ]),
+            ]
+            """
         case .appExtension: """
-        [
-            // Link to Foundation framework which implements the _NSExtensionMain entrypoint
-            .linkedFramework("Foundation"),
-            .unsafeFlags([
-                // Set the entry point to Foundation`_NSExtensionMain
-                "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
-                // Include frameworks that the host app may use
-                "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../Frameworks",
-                // ...as well as our own
-                "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",
-            ]),
-        ]
-        """
+            [
+                // Link to Foundation framework which implements the _NSExtensionMain entrypoint
+                .linkedFramework("Foundation"),
+                .unsafeFlags([
+                    \(platformVersionFlags),
+                    // Set the entry point to Foundation`_NSExtensionMain
+                    "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
+                    // Include frameworks that the host app may use
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../Frameworks",
+                    // ...as well as our own
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",
+                ]),
+            ]
+            """
         }
     }
 }
